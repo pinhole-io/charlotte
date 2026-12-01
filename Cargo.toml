@@ -6,8 +6,7 @@ description = "Web-research agent SDK with browser tools, search, and crawl"
 license = "MIT"
 repository = "https://github.com/pinhole-io/charlotte"
 readme = "README.md"
-# Align with playwright-rs MSRV (see https://crates.io/crates/playwright-rs)
-rust-version = "1.88"
+rust-version = "1.100"
 
 [dependencies]
 anyhow = "1.0.103"
@@ -81,4 +80,6 @@ required-features = ["full"]
 
 [patch."https://github.com/pinhole-io/superglue"]
 superglue = { path = "../superglue" }
+
+[lints]
 
