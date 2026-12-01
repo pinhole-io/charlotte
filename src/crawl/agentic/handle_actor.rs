@@ -566,7 +566,9 @@ mod tests {
             assert!(source.contains("function charlotteCleanText"));
             assert!(source.contains("markdown: body.slice(0, 8000)"));
             assert!(source.contains("const body = charlottePageText()"));
-            assert!(source.contains("proseText.length >= 400 && proseText.length * 2 >= cleanRootText.length"));
+            assert!(source.contains(
+                "proseText.length >= 400 && proseText.length * 2 >= cleanRootText.length"
+            ));
             assert!(!source.contains("document.body.innerText"));
         }
     }
