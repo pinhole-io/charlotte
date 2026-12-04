@@ -288,36 +288,49 @@ fn parse_document_bytes_with_content_type(
     Ok(result)
 }
 
+const MAX_DOCUMENT_BYTES: usize = 25 * 1024 * 1024;
+
 pub async fn parse_document_url(
     url: &str,
     max_markdown_chars: usize,
 ) -> Result<Value, CharlotteError> {
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| CharlotteError::msg(format!("document fetch failed: {e}")))?;
-    let status = resp.status().as_u16();
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string);
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| CharlotteError::msg(format!("document read failed: {e}")))?;
-    let mut result = parse_document_bytes_with_content_type(
-        &bytes,
+    parse_document_url_with_policy(
         url,
         max_markdown_chars,
-        content_type.as_deref(),
+        &crate::browser::url_policy::UrlPolicy::permissive(),
+    )
+    .await
+}
+
+pub(crate) async fn parse_document_url_with_policy(
+    url: &str,
+    max_markdown_chars: usize,
+    policy: &crate::browser::url_policy::UrlPolicy,
+) -> Result<Value, CharlotteError> {
+    let resp = crate::ingest::safe_fetch::fetch_bounded(
+        url,
+        policy,
+        concat!("Charlotte/", env!("CARGO_PKG_VERSION")),
+        MAX_DOCUMENT_BYTES,
+    )
+    .await
+    .map_err(CharlotteError::from)?;
+    if !(200..300).contains(&resp.status) {
+        return Err(CharlotteError::msg(format!(
+            "document fetch failed with status {}",
+            resp.status
+        )));
+    }
+    let mut result = parse_document_bytes_with_content_type(
+        &resp.body,
+        &resp.final_url,
+        max_markdown_chars,
+        resp.content_type.as_deref(),
     )?;
     if let Some(object) = result.as_object_mut() {
-        object.insert("url".into(), json!(url));
-        object.insert("status".into(), json!(status));
-        object.insert("content_type".into(), json!(content_type));
+        object.insert("url".into(), json!(resp.final_url));
+        object.insert("status".into(), json!(resp.status));
+        object.insert("content_type".into(), json!(resp.content_type));
     }
     Ok(result)
 }

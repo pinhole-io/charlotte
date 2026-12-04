@@ -1,10 +1,7 @@
 //! HTTP `fetch` with Markdown extraction for host-selected Charlotte tools.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use url::Url;
 
 use superglue::http::HttpClient;
 use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
@@ -13,12 +10,10 @@ use crate::browser::tool_error;
 use crate::browser::url_policy::UrlPolicy;
 use crate::error::CharlotteError;
 use crate::ingest::markdown::{AGENT_DEFAULT_MAX_MARKDOWN_CHARS, html_to_markdown_limited};
+use crate::ingest::safe_fetch::{MAX_URL_BYTES, fetch_bounded};
 use crate::tools::names::FETCH;
 
-const MAX_URL_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn fetch_spec() -> ToolSpec {
     ToolSpec {
@@ -73,36 +68,21 @@ pub async fn fetch_url(
     policy: &UrlPolicy,
     raw_url: &str,
 ) -> Result<Value, CharlotteError> {
-    let url = match parse_fetch_url(raw_url) {
-        Ok(url) => url,
-        Err(error) => return Ok(failure(error, None)),
+    let resp = match fetch_bounded(raw_url, policy, &http.config.user_agent, MAX_BODY_BYTES).await {
+        Ok(resp) => resp,
+        Err(error) => return Ok(failure(&error.message, None)),
     };
-    if let Err(error) = policy.check_resolved(url.as_str()).await {
-        return Ok(failure(&error.to_string(), None));
+    if !(200..300).contains(&resp.status) {
+        return Ok(failure("request failed", Some(resp.status)));
     }
-
-    let client = match http.clone_with_timeouts(REQUEST_TIMEOUT, CONNECT_TIMEOUT) {
-        Ok(client) => client,
-        Err(_) => return Ok(failure("request failed", None)),
-    };
-    let body = match client.get(url.as_str()).await {
-        Ok(body) => body,
-        Err(error) => {
-            let status = error.status().map(|code| code.as_u16());
-            return Ok(failure("request failed", status));
-        }
-    };
-    if body.len() > MAX_BODY_BYTES {
-        return Ok(failure("response too large", None));
-    }
-    let raw = String::from_utf8_lossy(&body);
-    let html = looks_like_html(None, &raw);
+    let raw = String::from_utf8_lossy(&resp.body);
+    let html = looks_like_html(resp.content_type.as_deref(), &raw);
     let detect_type = if html {
         Some("text/html")
     } else {
         Some("text/plain")
     };
-    let (text, truncated) = match extract_body(&body, detect_type) {
+    let (text, truncated) = match extract_body(&resp.body, detect_type) {
         Ok(extracted) => extracted,
         Err(error) => return Ok(failure(&error.to_string(), None)),
     };
@@ -110,26 +90,17 @@ pub async fn fetch_url(
     let content_type = if html { "text/markdown" } else { "text/plain" };
     Ok(json!({
         "ok": true,
-        "status": 200,
-        "url": url.as_str(),
+        "status": resp.status,
+        "url": resp.final_url,
         "content_type": content_type,
         "text": text,
         "truncated": truncated,
     }))
 }
 
-fn parse_fetch_url(raw: &str) -> Result<Url, &'static str> {
-    if raw.is_empty() || raw.len() > MAX_URL_BYTES || raw.chars().any(char::is_control) {
-        return Err("invalid URL");
-    }
-    let url = Url::parse(raw).map_err(|_| "invalid URL")?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("URL must use http or https");
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("URL credentials are not allowed");
-    }
-    Ok(url)
+#[cfg(test)]
+fn parse_fetch_url(raw: &str) -> Result<url::Url, &'static str> {
+    crate::ingest::safe_fetch::validate_http_url(raw)
 }
 
 fn extract_body(body: &[u8], content_type: Option<&str>) -> Result<(String, bool), CharlotteError> {

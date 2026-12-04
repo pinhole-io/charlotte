@@ -16,6 +16,7 @@ pub(crate) mod extract;
 pub(crate) mod markdown;
 #[cfg(feature = "documents")]
 pub(crate) mod parse_document;
+pub(crate) mod safe_fetch;
 pub(crate) mod validate;
 
 use std::sync::Arc;

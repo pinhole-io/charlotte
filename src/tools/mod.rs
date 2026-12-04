@@ -533,7 +533,10 @@ async fn register_full_charlotte_tools(
     #[cfg(feature = "documents")]
     register_browser_tool(
         registry,
-        Arc::new(ParseDocumentTool(Arc::clone(h))),
+        Arc::new(ParseDocumentTool {
+            browser: Arc::clone(h),
+            policy: config.url_policy.clone(),
+        }),
         Arc::clone(guard_state),
     )
     .await?;

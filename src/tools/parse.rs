@@ -5,11 +5,17 @@ use serde_json::{Value, json};
 
 use superglue::tools::{Tool, ToolInvokeError, ToolSpec};
 
+use crate::browser::url_policy::UrlPolicy;
 use crate::browser::{BrowserHandle, tool_error};
-use crate::ingest::parse_document::{DOCUMENT_MAX_MARKDOWN_CHARS_DEFAULT, parse_document_url};
+use crate::ingest::parse_document::{
+    DOCUMENT_MAX_MARKDOWN_CHARS_DEFAULT, parse_document_url_with_policy,
+};
 use crate::tools::names::PARSE_DOCUMENT;
 
-pub(crate) struct ParseDocumentTool(pub(crate) Arc<BrowserHandle>);
+pub(crate) struct ParseDocumentTool {
+    pub(crate) browser: Arc<BrowserHandle>,
+    pub(crate) policy: UrlPolicy,
+}
 
 #[async_trait]
 impl Tool for ParseDocumentTool {
@@ -37,13 +43,16 @@ impl Tool for ParseDocumentTool {
             .get("url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolInvokeError::handler("missing string field: url", None))?;
-        self.0.enforce_url_policy(url).await.map_err(tool_error)?;
+        self.browser
+            .enforce_url_policy(url)
+            .await
+            .map_err(tool_error)?;
         let max_markdown_chars = arguments
             .get("max_markdown_chars")
             .and_then(|v| v.as_u64())
             .map(|n| n as usize)
             .unwrap_or(DOCUMENT_MAX_MARKDOWN_CHARS_DEFAULT);
-        parse_document_url(url, max_markdown_chars)
+        parse_document_url_with_policy(url, max_markdown_chars, &self.policy)
             .await
             .map_err(tool_error)
     }

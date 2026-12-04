@@ -3,7 +3,7 @@
 //! When [`UrlPolicy::is_restricted`] is false (default), every `http`/`https` URL is allowed.
 //! Otherwise, host suffix rules and private IP blocking apply.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use url::Url;
 
@@ -35,9 +35,10 @@ impl UrlPolicy {
     /// Validate `url_str` before navigation or crawl seeding.
     pub fn check(&self, url_str: &str) -> Result<(), CharlotteError> {
         let u = self.parse(url_str)?;
-        let host = u
+        let raw_host = u
             .host_str()
             .ok_or_else(|| CharlotteError::msg("URL has no host"))?;
+        let host = strip_ipv6_brackets(raw_host);
 
         if self.block_private_ips {
             if let Ok(ip) = host.parse::<IpAddr>() {
@@ -56,33 +57,42 @@ impl UrlPolicy {
         Ok(())
     }
 
-    /// Validate the URL and every address returned by DNS.
-    pub async fn check_resolved(&self, url_str: &str) -> Result<(), CharlotteError> {
+    /// Validate the URL and return checked socket addresses for DNS pinning.
+    pub async fn resolve_checked(&self, url_str: &str) -> Result<Vec<SocketAddr>, CharlotteError> {
         self.check(url_str)?;
-        if !self.block_private_ips {
-            return Ok(());
-        }
         let url = self.parse(url_str)?;
-        let host = url
+        let raw_host = url
             .host_str()
             .ok_or_else(|| CharlotteError::msg("URL has no host"))?;
-        if host.parse::<IpAddr>().is_ok() {
-            return Ok(());
-        }
+        let host = strip_ipv6_brackets(raw_host);
         let port = url
             .port_or_known_default()
             .ok_or_else(|| CharlotteError::msg("URL has no network port"))?;
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if self.block_private_ips {
+                reject_non_public_ip(ip)?;
+            }
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        if !self.block_private_ips {
+            return Ok(Vec::new());
+        }
         let addresses = tokio::net::lookup_host((host, port))
             .await
             .map_err(|_| CharlotteError::msg("URL host could not be resolved"))?
-            .map(|address| address.ip())
             .collect::<Vec<_>>();
         if addresses.is_empty() {
             return Err(CharlotteError::msg("URL host resolved to no addresses"));
         }
-        for address in addresses {
-            reject_non_public_ip(address)?;
+        for address in &addresses {
+            reject_non_public_ip(address.ip())?;
         }
+        Ok(addresses)
+    }
+
+    /// Validate the URL and every address returned by DNS.
+    pub async fn check_resolved(&self, url_str: &str) -> Result<(), CharlotteError> {
+        let _ = self.resolve_checked(url_str).await?;
         Ok(())
     }
 
@@ -97,6 +107,12 @@ impl UrlPolicy {
         }
         Ok(u)
     }
+}
+
+pub(crate) fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 fn reject_non_public_ip(ip: IpAddr) -> Result<(), CharlotteError> {
@@ -143,6 +159,9 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
                 || octets[0] >= 240
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(v4));
+            }
             let segments = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -205,5 +224,17 @@ mod tests {
             let ip = address.parse().expect("static IP");
             assert!(is_non_public_ip(ip), "{address} should be blocked");
         }
+    }
+
+    #[test]
+    fn blocks_bracketed_ipv6_and_ipv4_mapped_loopback() {
+        let p = UrlPolicy {
+            allow_host_suffixes: vec![],
+            block_private_ips: true,
+        };
+        assert!(p.check("http://[::1]/").is_err());
+        assert!(p.check("http://[fe80::1]/").is_err());
+        assert!(p.check("http://[::ffff:127.0.0.1]/").is_err());
+        assert!(p.check("http://[::ffff:169.254.169.254]/").is_err());
     }
 }
