@@ -4,6 +4,7 @@
 //! bind is `127.0.0.1:11236`. A non-loopback bind requires `CHARLOTTE_CRAWL_TOKEN`.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,9 +14,15 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Router, extract::rejection::JsonRejection};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 
 use crate::browser::BrowserConfig;
 use crate::browser::url_policy::UrlPolicy;
@@ -55,6 +62,8 @@ pub async fn run() -> Result<(), CharlotteError> {
     let addr = bind_from_env()?;
     let token = token_from_env();
     ensure_public_bind_has_token(addr, &token)?;
+    let tls = tls_from_env()?;
+    let tls_config = tls.as_ref().map(build_tls_server_config).transpose()?;
     let capacity = CrawlCapacityConfig::server().apply_env()?;
     let mut browser = apply_browser_config_from_env(BrowserConfig::default());
     browser.headless = true;
@@ -62,15 +71,30 @@ pub async fn run() -> Result<(), CharlotteError> {
     let runtime = Arc::new(CrawlRuntime::start(capacity, browser).await?);
     let crawl: Arc<dyn CrawlExecutor> = runtime.clone();
     let app = router(crawl, token);
-    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
+    let listener = TcpListener::bind(addr).await.map_err(|error| {
         CharlotteError::msg(format!("crawl service failed to bind {addr}: {error}"))
     })?;
-    tracing::info!(%addr, "crawl service listening");
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await;
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let result = if let Some(server_config) = tls_config {
+        let tls_listener = TlsListener::new(listener, TlsAcceptor::from(server_config));
+        tracing::info!(%addr, "crawl TLS service listening");
+        axum::serve(tls_listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+    } else {
+        if !addr.ip().is_loopback() {
+            tracing::warn!(
+                %addr,
+                "crawl service listening on non-loopback address without TLS; set CHARLOTTE_TLS_CERT and CHARLOTTE_TLS_KEY"
+            );
+        }
+        tracing::info!(%addr, "crawl service listening");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+    };
     let close_result = runtime.close().await;
     if let Err(error) = result {
         return Err(CharlotteError::msg(format!(
@@ -78,6 +102,148 @@ pub async fn run() -> Result<(), CharlotteError> {
         )));
     }
     close_result
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TlsConfig {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+}
+
+pub(crate) fn tls_from_env() -> Result<Option<TlsConfig>, CharlotteError> {
+    let cert = std::env::var("CHARLOTTE_TLS_CERT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let key = std::env::var("CHARLOTTE_TLS_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    tls_from_parts(cert, key)
+}
+
+pub(crate) fn tls_from_parts(
+    cert_path: Option<PathBuf>,
+    key_path: Option<PathBuf>,
+) -> Result<Option<TlsConfig>, CharlotteError> {
+    match (cert_path, key_path) {
+        (Some(cert_path), Some(key_path)) => Ok(Some(TlsConfig {
+            cert_path,
+            key_path,
+        })),
+        (None, None) => Ok(None),
+        _ => Err(CharlotteError::msg(
+            "CHARLOTTE_TLS_CERT and CHARLOTTE_TLS_KEY must both be set when TLS is enabled",
+        )),
+    }
+}
+
+pub(crate) fn build_tls_server_config(
+    tls: &TlsConfig,
+) -> Result<Arc<rustls::ServerConfig>, CharlotteError> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&tls.cert_path)
+        .map_err(|e| {
+            CharlotteError::msg(format!(
+                "failed to open CHARLOTTE_TLS_CERT {}: {e}",
+                tls.cert_path.display()
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            CharlotteError::msg(format!(
+                "failed to parse CHARLOTTE_TLS_CERT {}: {e}",
+                tls.cert_path.display()
+            ))
+        })?;
+    if certs.is_empty() {
+        return Err(CharlotteError::msg(format!(
+            "no certificates found in {}",
+            tls.cert_path.display()
+        )));
+    }
+    let key = PrivateKeyDer::from_pem_file(&tls.key_path).map_err(|e| {
+        CharlotteError::msg(format!(
+            "failed to load CHARLOTTE_TLS_KEY {}: {e}",
+            tls.key_path.display()
+        ))
+    })?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CharlotteError::msg(format!("TLS protocol config failed: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| CharlotteError::msg(format!("TLS cert/key pair invalid: {e}")))?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const TLS_ACCEPT_QUEUE: usize = 64;
+
+struct TlsListener {
+    local_addr: SocketAddr,
+    rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+}
+
+impl TlsListener {
+    fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> Self {
+        let local_addr = tcp
+            .local_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let (tx, rx) = mpsc::channel(TLS_ACCEPT_QUEUE);
+        tokio::spawn(async move {
+            loop {
+                match tcp.accept().await {
+                    Ok((stream, peer_addr)) => {
+                        let acceptor = acceptor.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(
+                                TLS_HANDSHAKE_TIMEOUT,
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    let _ = tx.send((tls_stream, peer_addr)).await;
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::debug!(%peer_addr, %err, "crawl TLS handshake failed");
+                                }
+                                Err(_) => {
+                                    tracing::debug!(%peer_addr, "crawl TLS handshake timed out");
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "crawl TCP accept error");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
+        Self { local_addr, rx }
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(conn) => conn,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
 }
 
 pub(crate) fn bind_from_env() -> Result<SocketAddr, CharlotteError> {
@@ -504,5 +670,29 @@ mod tests {
             .expect("request");
         let (ok, _, _) = send(app, authed).await;
         assert_eq!(ok, StatusCode::OK);
+    }
+
+    #[test]
+    fn tls_parts_require_both_cert_and_key() {
+        assert_eq!(tls_from_parts(None, None).unwrap(), None);
+        assert!(tls_from_parts(Some(PathBuf::from("cert.pem")), None).is_err());
+        assert!(tls_from_parts(None, Some(PathBuf::from("key.pem"))).is_err());
+        let paired = tls_from_parts(
+            Some(PathBuf::from("cert.pem")),
+            Some(PathBuf::from("key.pem")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(paired.cert_path, PathBuf::from("cert.pem"));
+        assert_eq!(paired.key_path, PathBuf::from("key.pem"));
+    }
+
+    #[test]
+    fn tls_config_rejects_missing_or_empty_pem() {
+        let missing = TlsConfig {
+            cert_path: PathBuf::from("/nonexistent-charlotte-cert.pem"),
+            key_path: PathBuf::from("/nonexistent-charlotte-key.pem"),
+        };
+        assert!(build_tls_server_config(&missing).is_err());
     }
 }

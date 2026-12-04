@@ -30,6 +30,9 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "process", "io-util", "time", "net", "signal"] }
 axum = { version = "0.8", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 http-body-util = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["std", "fmt", "env-filter", "ansi"] }
@@ -51,7 +54,7 @@ default = ["full"]
 full = ["cli", "documents", "notepad", "qdrant"]
 host = ["dep:lockbox"]
 harn = ["host"]
-serve = ["dep:axum", "dep:tower", "dep:http-body-util", "dep:tracing-subscriber"]
+serve = ["dep:axum", "dep:rustls", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:tower", "dep:http-body-util", "dep:tracing-subscriber"]
 cli = ["dep:clap"]
 documents = ["dep:calamine", "dep:docx-rs", "dep:pdf-extract", "dep:zip"]
 notepad = ["dep:notepad"]
