@@ -112,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 thinking: &thinking,
                 temperature: opts.temperature,
                 steering: None,
+                loop_state: None,
             },
             |piece| {
                 if let StreamPiece::Text(text) = piece {

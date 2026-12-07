@@ -385,6 +385,7 @@ async fn run_turn(
             thinking: &thinking,
             temperature: session.options.temperature,
             steering: None,
+            loop_state: None,
         },
         |piece| render_piece(piece, session.debug_chat),
     )

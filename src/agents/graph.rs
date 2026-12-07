@@ -648,6 +648,7 @@ async fn run_node(
             thinking: &thinking,
             temperature: options.temperature,
             steering: None,
+            loop_state: None,
         },
         |_| {},
     )
