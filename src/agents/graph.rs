@@ -649,6 +649,7 @@ async fn run_node(
             temperature: options.temperature,
             steering: None,
             loop_state: None,
+            engineering: true,
         },
         |_| {},
     )

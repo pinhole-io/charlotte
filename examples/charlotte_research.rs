@@ -362,6 +362,7 @@ async fn run_single(
             temperature: runtime.base_opts.temperature,
             steering: None,
             loop_state: None,
+            engineering: true,
         },
         |piece| {
             if let StreamPiece::Text(text) = piece {
@@ -467,6 +468,7 @@ async fn run_interactive(
                 temperature: base_opts.temperature,
                 steering: None,
                 loop_state: None,
+                engineering: true,
             },
             |piece| {
                 if let StreamPiece::Text(text) = piece {
