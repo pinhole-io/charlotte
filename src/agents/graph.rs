@@ -68,6 +68,31 @@ impl ResearchNode {
     }
 }
 
+/// One page a search returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResearchPage {
+    pub title: String,
+    pub url: String,
+}
+
+/// One step the desk can show while a research graph is still running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResearchEvent {
+    /// The graph entered this node. `preview` is a short plain snippet.
+    Phase { node: ResearchNode, preview: String },
+    /// A web search is starting.
+    Query(String),
+    /// Pages returned for `query`. Empty `pages` means the search found nothing.
+    Sources {
+        query: String,
+        pages: Vec<ResearchPage>,
+    },
+    /// A page read is starting.
+    Reading(String),
+}
+
+type ResearchSink = Arc<dyn Fn(ResearchEvent) + Send + Sync>;
+
 /// Text from one node.
 ///
 /// `thin` is set only by the research read node.
@@ -327,6 +352,7 @@ pub async fn ask_clarifying_questions(
 ///
 /// `tool_rounds` caps search and read, including the context pass.
 /// Plan stays at 1 round. Write stays at 2 rounds.
+/// `on_event` receives each phase, search, and page read.
 pub async fn run_research_graph(
     query: &str,
     answers: &[(String, String)],
@@ -335,6 +361,7 @@ pub async fn run_research_graph(
     tool_rounds: u32,
     on_node: impl Fn(ResearchNode),
     on_plan: impl Fn(&str),
+    on_event: impl Fn(ResearchEvent) + Send + Sync + 'static,
 ) -> Result<String, CharlotteError> {
     let http = http_client_from_env().map_err(|err| CharlotteError::msg(err.to_string()))?;
     let search = search_config_from_env()?;
@@ -346,6 +373,7 @@ pub async fn run_research_graph(
         tool_rounds
     };
     let mut browser = None;
+    let on_event: ResearchSink = Arc::new(on_event);
     let mut live = Live {
         cancel: &cancel,
         task: &task,
@@ -355,6 +383,7 @@ pub async fn run_research_graph(
         search: &search,
         browser_config: &browser_config,
         browser: &mut browser,
+        on_event: &on_event,
     };
     let result = walk_live(&mut live, &on_node, &on_plan).await;
     if let Some(browser) = browser {
@@ -372,6 +401,7 @@ struct Live<'a> {
     search: &'a SearchConfig,
     browser_config: &'a BrowserConfig,
     browser: &'a mut Option<BrowserHandle>,
+    on_event: &'a ResearchSink,
 }
 
 async fn walk_live(
@@ -381,15 +411,21 @@ async fn walk_live(
 ) -> Result<String, CharlotteError> {
     let mut state = WalkState::start();
     let mut prior = String::new();
+    let mut latest = String::new();
     loop {
         if live.cancel.is_cancelled() {
             return Err(CharlotteError::msg("cancelled"));
         }
         on_node(state.node);
+        (live.on_event)(ResearchEvent::Phase {
+            node: state.node,
+            preview: phase_preview(state.node, live.task, &latest),
+        });
         let output = live_step(live, state.node, &prior).await?;
         if state.node == ResearchNode::Plan && !output.text.trim().is_empty() {
             on_plan(&output.text);
         }
+        latest = output.text.clone();
         prior = join_prior(&prior, state.node, &output.text);
         match next_research_node(state, output.needs_context, output.thin) {
             Some(next) => state = next,
@@ -496,12 +532,16 @@ async fn search_node(
 ) -> Result<NodeOutput, CharlotteError> {
     let handle = ensure_browser(live.search, live.browser_config, live.browser).await?;
     let registry = ToolRegistry::new();
+    let search: Arc<dyn Tool> = Arc::new(SearchTool {
+        http: live.http.clone(),
+        search: live.search.clone(),
+        browser: handle,
+    });
     registry
-        .register(Arc::new(ReportFailure::new(Arc::new(SearchTool {
-            http: live.http.clone(),
-            search: live.search.clone(),
-            browser: handle,
-        }))))
+        .register(Arc::new(ReportFailure::new(noted_tool(
+            search,
+            Arc::clone(live.on_event),
+        ))))
         .await
         .map_err(|err| CharlotteError::msg(err.to_string()))?;
     let text = run_node(
@@ -530,7 +570,10 @@ async fn read_node(
     let registry = ToolRegistry::new();
     for tool in research_read_tools(&handle, live.browser_config, live.http) {
         registry
-            .register(Arc::new(ReportFailure::new(tool)))
+            .register(Arc::new(ReportFailure::new(noted_tool(
+                tool,
+                Arc::clone(live.on_event),
+            ))))
             .await
             .map_err(|err| CharlotteError::msg(err.to_string()))?;
     }
@@ -650,6 +693,7 @@ async fn run_node(
             steering: None,
             loop_state: None,
             engineering: true,
+            resume_user: None,
         },
         |_| {},
     )
@@ -697,6 +741,169 @@ impl Tool for SearchTool {
     }
 }
 
+const EVENT_QUERY_CHARS: usize = 300;
+const EVENT_TITLE_CHARS: usize = 200;
+const EVENT_URL_CHARS: usize = 2_000;
+const EVENT_PAGE_CAP: usize = 8;
+
+fn noted_tool(inner: Arc<dyn Tool>, on_event: ResearchSink) -> Arc<dyn Tool> {
+    Arc::new(NotedTool { inner, on_event })
+}
+
+struct NotedTool {
+    inner: Arc<dyn Tool>,
+    on_event: ResearchSink,
+}
+
+#[async_trait]
+impl Tool for NotedTool {
+    fn spec(&self) -> ToolSpec {
+        self.inner.spec()
+    }
+
+    async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        let name = self.inner.spec().name;
+        for event in research_tool_events(&name, &arguments, None) {
+            (self.on_event)(event);
+        }
+        let result = self.inner.call(arguments.clone()).await?;
+        for event in research_tool_events(&name, &arguments, Some(&result)) {
+            (self.on_event)(event);
+        }
+        Ok(result)
+    }
+}
+
+fn research_tool_events(
+    tool: &str,
+    arguments: &Value,
+    result: Option<&Value>,
+) -> Vec<ResearchEvent> {
+    match tool {
+        "web_search" => search_events(arguments, result),
+        "fetch" | "agentic_crawl" | "scrape_many" => read_events(tool, arguments, result),
+        _ => Vec::new(),
+    }
+}
+
+fn search_events(arguments: &Value, result: Option<&Value>) -> Vec<ResearchEvent> {
+    let query = clip_event(
+        arguments.get("query").and_then(Value::as_str).unwrap_or(""),
+        EVENT_QUERY_CHARS,
+    );
+    if query.is_empty() {
+        return Vec::new();
+    }
+    match result {
+        None => vec![ResearchEvent::Query(query)],
+        Some(value) => vec![ResearchEvent::Sources {
+            query,
+            pages: pages_from(value),
+        }],
+    }
+}
+
+fn read_events(tool: &str, arguments: &Value, result: Option<&Value>) -> Vec<ResearchEvent> {
+    if result.is_some() {
+        return Vec::new();
+    }
+    read_urls(tool, arguments)
+        .into_iter()
+        .map(ResearchEvent::Reading)
+        .collect()
+}
+
+fn read_urls(tool: &str, arguments: &Value) -> Vec<String> {
+    match tool {
+        "fetch" => one_url(arguments.get("url")),
+        "agentic_crawl" => one_url(arguments.get("seed_url")),
+        "scrape_many" => arguments
+            .get("urls")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|url| {
+                        let url = clip_event(url, EVENT_URL_CHARS);
+                        (!url.is_empty()).then_some(url)
+                    })
+                    .take(EVENT_PAGE_CAP)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn one_url(value: Option<&Value>) -> Vec<String> {
+    let Some(url) = value.and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let url = clip_event(url, EVENT_URL_CHARS);
+    if url.is_empty() {
+        Vec::new()
+    } else {
+        vec![url]
+    }
+}
+
+fn pages_from(value: &Value) -> Vec<ResearchPage> {
+    let Some(rows) = value.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(page_from)
+        .take(EVENT_PAGE_CAP)
+        .collect()
+}
+
+fn page_from(row: &Value) -> Option<ResearchPage> {
+    let title = clip_event(
+        row.get("title").and_then(Value::as_str).unwrap_or(""),
+        EVENT_TITLE_CHARS,
+    );
+    let url = clip_event(
+        row.get("url").and_then(Value::as_str).unwrap_or(""),
+        EVENT_URL_CHARS,
+    );
+    if title.is_empty() && url.is_empty() {
+        None
+    } else {
+        Some(ResearchPage { title, url })
+    }
+}
+
+/// The desk note for this node. The initial planning step uses the task. Later steps use only
+/// the previous step's output and omit internal workflow gate tokens.
+fn phase_preview(node: ResearchNode, task: &str, latest: &str) -> String {
+    let latest = latest.trim();
+    if latest.is_empty() {
+        return match node {
+            ResearchNode::Plan => collapse_ws(task),
+            _ => String::new(),
+        };
+    }
+    if is_gate_token(latest) {
+        return String::new();
+    }
+    latest.to_string()
+}
+
+fn is_gate_token(text: &str) -> bool {
+    matches!(
+        text,
+        "Approve the spec." | "Approve the plan." | "Approve the spec and the plan."
+    ) || (text.starts_with("Need: ") && !text.contains('\n'))
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clip_event(text: &str, max: usize) -> String {
+    text.trim().chars().take(max).collect()
+}
+
 /// Turn a tool error into `ok: false` so [`jig::FailureTracker`] can see it.
 ///
 /// The runner cancels the turn when the same failure repeats.
@@ -731,6 +938,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_phase_preview_uses_the_task_then_the_text_so_far() {
+        assert_eq!(
+            phase_preview(ResearchNode::Plan, "  fresno ca\nweather ", ""),
+            "fresno ca weather"
+        );
+        let long = "word ".repeat(20);
+        let preview = phase_preview(ResearchNode::Plan, &long, "");
+        assert_eq!(preview.split_whitespace().count(), 20);
+        assert!(!preview.contains('…'));
+        assert_eq!(
+            phase_preview(ResearchNode::ContextSearch, "task", "gathered facts"),
+            "gathered facts"
+        );
+        assert_eq!(phase_preview(ResearchNode::Search, "task", "   "), "");
+        assert_eq!(
+            phase_preview(ResearchNode::ContextRead, "task", "Approve the spec."),
+            ""
+        );
+        assert_eq!(
+            phase_preview(ResearchNode::Search, "task", "Need: out_of_scope."),
+            ""
+        );
+        assert_eq!(
+            phase_preview(
+                ResearchNode::ContextSearch,
+                "task",
+                "## Planning\nFind Fresno.\n",
+            ),
+            "## Planning\nFind Fresno."
+        );
+    }
+
+    #[test]
     fn card_phase_is_the_node() {
         assert_eq!(ResearchNode::Plan.phase(), "Planning");
         assert_eq!(ResearchNode::ContextSearch.phase(), "Gathering");
@@ -738,6 +978,94 @@ mod tests {
         assert_eq!(ResearchNode::Search.phase(), "Searching");
         assert_eq!(ResearchNode::Read.phase(), "Reading");
         assert_eq!(ResearchNode::Write.phase(), "Writing");
+    }
+
+    #[test]
+    fn a_search_reports_the_query_then_the_pages() {
+        let args = json!({"query": " harness engineering "});
+        let start = research_tool_events("web_search", &args, None);
+        assert_eq!(
+            start,
+            vec![ResearchEvent::Query("harness engineering".to_string())]
+        );
+        let done = research_tool_events(
+            "web_search",
+            &args,
+            Some(&json!({
+                "results": [
+                    {"title": "Paper", "url": "https://arxiv.org/abs/1", "snippet": "x"},
+                    {"title": "", "url": "", "snippet": "skip"}
+                ]
+            })),
+        );
+        assert_eq!(
+            done,
+            vec![ResearchEvent::Sources {
+                query: "harness engineering".to_string(),
+                pages: vec![ResearchPage {
+                    title: "Paper".to_string(),
+                    url: "https://arxiv.org/abs/1".to_string(),
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_read_reports_the_url_before_the_page_returns() {
+        let fetch =
+            research_tool_events("fetch", &json!({"url": " https://arxiv.org/abs/1 "}), None);
+        assert_eq!(
+            fetch,
+            vec![ResearchEvent::Reading(
+                "https://arxiv.org/abs/1".to_string()
+            )]
+        );
+        assert!(
+            research_tool_events(
+                "fetch",
+                &json!({"url": "https://arxiv.org/abs/1"}),
+                Some(&json!({"ok": true})),
+            )
+            .is_empty()
+        );
+        let crawl = research_tool_events(
+            "agentic_crawl",
+            &json!({"seed_url": "https://arxiv.org/abs/2", "goal": "read"}),
+            None,
+        );
+        assert_eq!(
+            crawl,
+            vec![ResearchEvent::Reading(
+                "https://arxiv.org/abs/2".to_string()
+            )]
+        );
+        let many = research_tool_events(
+            "scrape_many",
+            &json!({"urls": ["https://arxiv.org/abs/3", ""]}),
+            None,
+        );
+        assert_eq!(
+            many,
+            vec![ResearchEvent::Reading(
+                "https://arxiv.org/abs/3".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn an_empty_search_still_reports_that_nothing_came_back() {
+        let done = research_tool_events(
+            "web_search",
+            &json!({"query": "missing"}),
+            Some(&json!({"ok": false})),
+        );
+        assert_eq!(
+            done,
+            vec![ResearchEvent::Sources {
+                query: "missing".to_string(),
+                pages: Vec::new(),
+            }]
+        );
     }
 
     #[test]

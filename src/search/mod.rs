@@ -13,7 +13,33 @@ use crate::error::CharlotteError;
 
 pub const DEFAULT_SEARXNG_URL: &str = "http://127.0.0.1:18088";
 const DEFAULT_WEB_SEARCH_COOLDOWN: Duration = Duration::from_secs(20);
-const DEFAULT_SEARXNG_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// Wait for one SearXNG HTTP response. Override with `CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS`.
+pub const DEFAULT_SEARXNG_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Seconds to wait for SearXNG. An unset or blank variable uses [`DEFAULT_SEARXNG_REQUEST_TIMEOUT`].
+///
+/// A value of `0` or a non-integer is an error. The variable is `CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS`.
+pub fn searxng_request_timeout_from_env() -> Result<Duration, CharlotteError> {
+    let Ok(raw) = std::env::var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS") else {
+        return Ok(DEFAULT_SEARXNG_REQUEST_TIMEOUT);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_SEARXNG_REQUEST_TIMEOUT);
+    }
+    let secs: u64 = trimmed.parse().map_err(|_| {
+        CharlotteError::msg(format!(
+            "invalid CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS value: {trimmed} (expected a positive number of seconds)"
+        ))
+    })?;
+    if secs == 0 {
+        return Err(CharlotteError::msg(
+            "invalid CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS value: 0 (expected a positive number of seconds)",
+        ));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
 const SEARXNG_CIRCUIT_OPEN: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,7 +93,7 @@ pub struct SearchConfig {
     pub searxng_base_url: String,
     /// Minimum gap between completed `web_search` calls on the SearXNG path.
     pub web_search_cooldown: Duration,
-    /// Per-request timeout for SearXNG HTTP calls so a hung tunnel fails fast.
+    /// How long one SearXNG HTTP call may run. The default is 120 seconds.
     pub searxng_request_timeout: Duration,
     throttle: Arc<WebSearchThrottle>,
 }

@@ -15,6 +15,7 @@
 //! | `CHARLOTTE_STORAGE_STATE_PATH` | Playwright storage state JSON for logged-in sessions. |
 //! | `CHARLOTTE_SEARCH_BACKEND` | Search backend: `searxng` (default) or `browser` (Playwright HTML scrape). |
 //! | `CHARLOTTE_SEARXNG_URL` | SearXNG base URL when using the `searxng` backend (default: `http://127.0.0.1:18088`). Queries use the instance's configured engines. |
+//! | `CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS` | Seconds to wait for one SearXNG response (default: 120). A value of `0` is rejected. |
 //! | `CHARLOTTE_SEARCH_URL_TEMPLATE` | Browser search URL with `{query}` (only when `CHARLOTTE_SEARCH_BACKEND=browser`). |
 //! | `CHARLOTTE_ALLOW_HOST_SUFFIXES` | Comma-separated host suffixes; when non-empty, only those hosts may be loaded. |
 //! | `CHARLOTTE_BLOCK_PRIVATE_IPS` | Set to `1` or `true` to block loopback/private IPs in URLs. |
@@ -35,7 +36,9 @@ use superglue::http::{ClientConfig, HttpClient};
 use crate::browser::url_policy::UrlPolicy;
 use crate::browser::{BrowserBackendKind, BrowserConfig};
 use crate::error::CharlotteError;
-use crate::search::{DEFAULT_SEARXNG_URL, SearchBackendKind, SearchConfig};
+use crate::search::{
+    DEFAULT_SEARXNG_URL, SearchBackendKind, SearchConfig, searxng_request_timeout_from_env,
+};
 
 pub const DEFAULT_CDP_ENDPOINT: &str = "http://127.0.0.1:9222";
 
@@ -170,11 +173,10 @@ pub fn search_config_from_env() -> Result<SearchConfig, CharlotteError> {
     if let Some(secs) = env_u64("CHARLOTTE_WEB_SEARCH_COOLDOWN_SECS") {
         web_search_cooldown = std::time::Duration::from_secs(secs);
     }
-    Ok(SearchConfig::new(
-        backend,
-        searxng_base_url,
-        web_search_cooldown,
-    ))
+    Ok(
+        SearchConfig::new(backend, searxng_base_url, web_search_cooldown)
+            .with_searxng_request_timeout(searxng_request_timeout_from_env()?),
+    )
 }
 
 /// Parse browser backend from `CHARLOTTE_BROWSER_BACKEND` with default `playwright`.
@@ -294,10 +296,41 @@ mod tests {
         unsafe {
             std::env::remove_var("CHARLOTTE_SEARCH_BACKEND");
             std::env::remove_var("CHARLOTTE_SEARXNG_URL");
+            std::env::remove_var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS");
         }
         let cfg = search_config_from_env().expect("search config");
         assert_eq!(cfg.backend, SearchBackendKind::Searxng);
         assert_eq!(cfg.searxng_base_url, DEFAULT_SEARXNG_URL);
+        assert_eq!(
+            cfg.searxng_request_timeout,
+            crate::search::DEFAULT_SEARXNG_REQUEST_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn search_config_reads_searxng_request_timeout() {
+        let _guard = env_lock().lock().expect("env lock");
+        // SAFETY: tests in this module guard process env mutation with a global lock.
+        unsafe {
+            std::env::remove_var("CHARLOTTE_SEARCH_BACKEND");
+            std::env::set_var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS", " 45 ");
+        }
+        let cfg = search_config_from_env().expect("search config");
+        assert_eq!(cfg.searxng_request_timeout, Duration::from_secs(45));
+        // SAFETY: tests in this module guard process env mutation with a global lock.
+        unsafe {
+            std::env::set_var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS", "0");
+        }
+        let err = search_config_from_env().expect_err("zero timeout should fail");
+        assert!(
+            err.to_string()
+                .contains("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS"),
+            "unexpected error: {err}"
+        );
+        // SAFETY: tests in this module guard process env mutation with a global lock.
+        unsafe {
+            std::env::remove_var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS");
+        }
     }
 
     #[test]

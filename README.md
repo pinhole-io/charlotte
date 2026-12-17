@@ -161,6 +161,7 @@ export CHARLOTTE_CDP_ENDPOINT=ws://127.0.0.1:9222
 | --- | --- | --- |
 | `CHARLOTTE_SEARCH_BACKEND` | `searxng` | `searxng` or `browser` |
 | `CHARLOTTE_SEARXNG_URL` | `http://127.0.0.1:18088` | SearXNG base URL |
+| `CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS` | `120` | Seconds to wait for one SearXNG response. `0` is rejected. |
 | `CHARLOTTE_SEARCH_URL_TEMPLATE` | DuckDuckGo HTML | Used when the backend is `browser` |
 | `CHARLOTTE_WEB_SEARCH_COOLDOWN_SECS` | `20` | Minimum gap between completed `web_search` calls |
 

@@ -114,6 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 steering: None,
                 loop_state: None,
                 engineering: true,
+                resume_user: None,
             },
             |piece| {
                 if let StreamPiece::Text(text) = piece {

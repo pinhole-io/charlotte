@@ -209,7 +209,7 @@ async fn run_charlotte(
          HTTP: HTTP_MAX_RETRIES, HTTP_RETRY_* , HTTP_QUOTA_PER_SECOND (optional).\n\
          Brief mode: CHARLOTTE_BRIEF_MODE=llm|heuristic|always|never (default llm).\n\
          Browser: CHARLOTTE_STORAGE_STATE_PATH, CHARLOTTE_SEARCH_URL_TEMPLATE, CHARLOTTE_WEB_SEARCH_ACTION_TIMEOUT_SECS, CHARLOTTE_ALLOW_HOST_SUFFIXES, CHARLOTTE_BLOCK_PRIVATE_IPS, CHARLOTTE_BROWSER_BACKEND, CHARLOTTE_CDP_ENDPOINT (optional).\n\
-         Search: CHARLOTTE_SEARCH_BACKEND=searxng|browser, CHARLOTTE_SEARXNG_URL (default http://127.0.0.1:18088), CHARLOTTE_WEB_SEARCH_COOLDOWN_SECS (default 20).\n\
+         Search: CHARLOTTE_SEARCH_BACKEND=searxng|browser, CHARLOTTE_SEARXNG_URL (default http://127.0.0.1:18088), CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS (default 120), CHARLOTTE_WEB_SEARCH_COOLDOWN_SECS (default 20).\n\
          Notepad: notepad_* tools enabled; large tool output auto-offloads to stubs.\n\
          Parallel: scrape_many opens isolated tabs on the shared browser (default 3 at a time).\n\
          Active search backend: {search_backend}{search_detail}\n\
@@ -387,6 +387,7 @@ async fn run_turn(
             steering: None,
             loop_state: None,
             engineering: true,
+            resume_user: None,
         },
         |piece| render_piece(piece, session.debug_chat),
     )
