@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
-[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](Cargo.toml)
+[![Rust 1.100.1](https://img.shields.io/badge/rust-1.100.1-orange.svg)](Cargo.toml)
 
 **A web-research agent SDK.** Browser tools, search, and crawl run on a [SuperGlue](https://github.com/pinhole-io/superglue) loop.
 
@@ -31,7 +31,9 @@ Charlotte launches Chromium through [playwright-rs](https://crates.io/crates/pla
 
 ## Requirements
 
-- Rust 1.88 or newer. `rust-version` in `Cargo.toml` follows playwright-rs.
+- Rust 1.100.1. `rust-toolchain.toml` pins the channel.
+- `sccache` on `PATH`.
+- `mold` on Linux.
 - Chromium that matches `playwright_rs::PLAYWRIGHT_VERSION`.
 - Network access on the first build so Cargo can fetch [superglue](https://github.com/pinhole-io/superglue) from git.
 - A sibling checkout of [jig](https://github.com/pinhole-io/jig). Cargo resolves `path = "../jig"`.

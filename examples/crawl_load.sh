@@ -38,7 +38,7 @@ if ! command -v curl >/dev/null || ! command -v python3 >/dev/null; then
 fi
 
 cd "${ROOT}"
-cargo build --bin charlotte-crawl --no-default-features --features serve
+cargo build --locked --bin charlotte-crawl --no-default-features --features serve
 TARGET="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 BIN="${TARGET}/debug/charlotte-crawl"
 
