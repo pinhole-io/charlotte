@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use charlotte::{
-    AutomationProfile, BriefMode, BrowserConfig, BrowserHandle, SearchBackendKind, agents,
-    apply_browser_config_from_env, charlotte_offload_config, compact_tool_messages,
-    expand_user_request_to_research_brief_shaped, http_client_from_env, judge_brief_gate,
-    make_tool_llm_context, new_notepad, register_charlotte_notepad_offload,
-    register_charlotte_qdrant_tools, register_charlotte_with_notepad, search_config_from_env,
-    should_expand_brief,
+    AutomationProfile, BriefMode, BrowserConfig, BrowserHandle, DEFAULT_PAPERS_COLLECTION,
+    PaperLibrary, SearchBackendKind, SuperGlueEmbedder, agents, apply_browser_config_from_env,
+    charlotte_offload_config, compact_tool_messages, expand_user_request_to_research_brief_shaped,
+    http_client_from_env, judge_brief_gate, make_tool_llm_context, new_notepad,
+    register_charlotte_notepad_offload, register_charlotte_with_notepad, register_library_tools,
+    register_paper_tools, search_config_from_env, should_expand_brief, url_policy_from_env,
 };
 use clap::{Parser, Subcommand};
 use jig::{
@@ -59,7 +59,7 @@ enum ChatAgent {
         #[arg(long)]
         debug_chat: bool,
     },
-    /// Qdrant: vector search and upsert (`qdrant_*`).
+    /// Paper RAG: search, read, store, and query papers in Qdrant.
     Babe {
         /// Qdrant gRPC URL (also `QDRANT_URL`).
         #[arg(long, default_value = "http://localhost:6334", env = "QDRANT_URL")]
@@ -419,8 +419,21 @@ async fn run_babe(
         .build()
         .map_err(|e| anyhow::anyhow!(e))?;
 
+    let search_config = search_config_from_env().map_err(|e| anyhow::anyhow!(e))?;
+    let policy = url_policy_from_env();
+    let embedder = Arc::new(
+        SuperGlueEmbedder::from_env(http.clone()).map_err(|e| anyhow::anyhow!(e.to_string()))?,
+    );
+    let library = Arc::new(
+        PaperLibrary::new(Arc::new(client), DEFAULT_PAPERS_COLLECTION, embedder)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+    );
+
     let tools = superglue::tools::ToolRegistry::new();
-    register_charlotte_qdrant_tools(&tools, &client)
+    register_paper_tools(&tools, http, &search_config, &policy)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    register_library_tools(&tools, library, http, &policy)
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
@@ -436,8 +449,8 @@ async fn run_babe(
     let verifiers = VerifierRegistry::with_builtins();
 
     println!(
-        "Babe — Qdrant. Type exit or quit to leave.\n\
-         Qdrant: {qdrant_url} (optional QDRANT_API_KEY).\n"
+        "Babe — paper library RAG. Type exit or quit to leave.\n\
+         Qdrant: {qdrant_url} (collection {DEFAULT_PAPERS_COLLECTION}; optional QDRANT_API_KEY).\n"
     );
 
     let mut transcript: Vec<ChatMessage> = Vec::new();

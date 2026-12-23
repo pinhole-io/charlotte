@@ -154,10 +154,31 @@ pub async fn web_search(
     }
 }
 
+#[cfg_attr(not(feature = "papers"), allow(dead_code))]
+pub(crate) async fn searxng_search_engines(
+    http: &HttpClient,
+    config: &SearchConfig,
+    query: &str,
+    engines: &[&str],
+    max_results: usize,
+) -> Result<Value, CharlotteError> {
+    searxng_query(http, config, query, engines, max_results).await
+}
+
 async fn searxng_web_search(
     http: &HttpClient,
     config: &SearchConfig,
     query: &str,
+    max_results: usize,
+) -> Result<Value, CharlotteError> {
+    searxng_query(http, config, query, &[], max_results).await
+}
+
+async fn searxng_query(
+    http: &HttpClient,
+    config: &SearchConfig,
+    query: &str,
+    engines: &[&str],
     max_results: usize,
 ) -> Result<Value, CharlotteError> {
     let max_results = max_results.clamp(1, 20);
@@ -182,7 +203,8 @@ async fn searxng_web_search(
 
     await_web_search_cooldown(&config.throttle, config.web_search_cooldown).await;
 
-    let search_url = build_searxng_search_url(&config.searxng_base_url, query);
+    let search_url =
+        build_searxng_search_url_with_engines(&config.searxng_base_url, query, engines);
     let fetch = tokio::time::timeout(config.searxng_request_timeout, http.get(&search_url)).await;
     let bytes = match fetch {
         Ok(Ok(b)) => b,
@@ -290,10 +312,16 @@ fn rows_empty(rows: &[Value]) -> bool {
     rows.is_empty()
 }
 
-fn build_searxng_search_url(base: &str, query: &str) -> String {
+fn build_searxng_search_url_with_engines(base: &str, query: &str, engines: &[&str]) -> String {
     let base = base.trim().trim_end_matches('/');
     let encoded = urlencoding::encode(query);
-    format!("{base}/search?q={encoded}&format=json")
+    if engines.is_empty() {
+        format!("{base}/search?q={encoded}&format=json")
+    } else {
+        let joined = engines.join(",");
+        let encoded_engines = urlencoding::encode(&joined);
+        format!("{base}/search?q={encoded}&format=json&engines={encoded_engines}")
+    }
 }
 
 fn parse_searxng_response(
@@ -339,11 +367,20 @@ fn map_searxng_row(row: Value) -> Option<Value> {
     if url.is_empty() && title.is_empty() {
         return None;
     }
-    Some(json!({
+    let mut mapped = json!({
         "title": title,
         "url": url,
         "snippet": snippet,
-    }))
+    });
+    if let Some(engine) = row
+        .get("engine")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        mapped["engine"] = json!(engine);
+    }
+    Some(mapped)
 }
 
 #[cfg(test)]
@@ -352,7 +389,11 @@ mod tests {
 
     #[test]
     fn build_searxng_search_url_encodes_query() {
-        let url = build_searxng_search_url("http://127.0.0.1:18088", "site:apple.com social");
+        let url = build_searxng_search_url_with_engines(
+            "http://127.0.0.1:18088",
+            "site:apple.com social",
+            &[],
+        );
         assert_eq!(
             url,
             "http://127.0.0.1:18088/search?q=site%3Aapple.com%20social&format=json"

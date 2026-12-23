@@ -482,7 +482,7 @@ async fn live_step(
         ResearchNode::ContextRead => {
             read_node(
                 live,
-                "Read the sources that fill the gaps in the plan. Summarize only those facts. Do not answer the research question.",
+                "Read only exact URLs from the Search results above (never invent placeholder URLs such as example.com). Summarize only the missing facts. Do not answer the research question.",
                 &user,
                 false,
             )
@@ -491,7 +491,7 @@ async fn live_step(
         ResearchNode::Search => {
             search_node(
                 live,
-                "Follow the plan. Search the web for the investigation. Call web_search. Report the titles, URLs, and snippets you will use.",
+                "Follow the plan. Search the web and academic papers for the investigation. Call web_search or paper_search. Report the titles, URLs, and snippets you will use.",
                 &user,
             )
             .await
@@ -499,7 +499,7 @@ async fn live_step(
         ResearchNode::Read => {
             read_node(
                 live,
-                "Read the sources. Reply with JSON only: {\"thin\":false,\"notes\":\"...\"}. Set thin to true when the sources cannot support an answer.",
+                "Read only exact URLs from the Search results above (never invent placeholder URLs such as example.com). Use paper_read for academic papers or PDFs. If no usable URLs appear above, set thin to true and return immediately without calling tools. Reply with JSON only: {\"thin\":false,\"notes\":\"...\"}.",
                 &user,
                 true,
             )
@@ -544,6 +544,17 @@ async fn search_node(
         ))))
         .await
         .map_err(|err| CharlotteError::msg(err.to_string()))?;
+    #[cfg(feature = "papers")]
+    {
+        let paper_search = crate::tools::paper_search_tool(live.http, live.search);
+        registry
+            .register(Arc::new(ReportFailure::new(noted_tool(
+                paper_search,
+                Arc::clone(live.on_event),
+            ))))
+            .await
+            .map_err(|err| CharlotteError::msg(err.to_string()))?;
+    }
     let text = run_node(
         instruction,
         live.tool_rounds,
@@ -572,6 +583,17 @@ async fn read_node(
         registry
             .register(Arc::new(ReportFailure::new(noted_tool(
                 tool,
+                Arc::clone(live.on_event),
+            ))))
+            .await
+            .map_err(|err| CharlotteError::msg(err.to_string()))?;
+    }
+    #[cfg(feature = "papers")]
+    {
+        let paper_read = crate::tools::paper_read_tool(live.http, &live.browser_config.url_policy);
+        registry
+            .register(Arc::new(ReportFailure::new(noted_tool(
+                paper_read,
                 Arc::clone(live.on_event),
             ))))
             .await
@@ -692,7 +714,7 @@ async fn run_node(
             temperature: options.temperature,
             steering: None,
             loop_state: None,
-            engineering: true,
+            engineering: false,
             resume_user: None,
         },
         |_| {},
@@ -780,8 +802,10 @@ fn research_tool_events(
     result: Option<&Value>,
 ) -> Vec<ResearchEvent> {
     match tool {
-        "web_search" => search_events(arguments, result),
-        "fetch" | "agentic_crawl" | "scrape_many" => read_events(tool, arguments, result),
+        "web_search" | "paper_search" => search_events(arguments, result),
+        "fetch" | "agentic_crawl" | "scrape_many" | "paper_read" => {
+            read_events(tool, arguments, result)
+        }
         _ => Vec::new(),
     }
 }
@@ -816,6 +840,19 @@ fn read_events(tool: &str, arguments: &Value, result: Option<&Value>) -> Vec<Res
 fn read_urls(tool: &str, arguments: &Value) -> Vec<String> {
     match tool {
         "fetch" => one_url(arguments.get("url")),
+        "paper_read" => {
+            let urls = one_url(arguments.get("url"));
+            if !urls.is_empty() {
+                return urls;
+            }
+            arguments
+                .get("arxiv_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|id| vec![format!("https://arxiv.org/abs/{id}")])
+                .unwrap_or_default()
+        }
         "agentic_crawl" => one_url(arguments.get("seed_url")),
         "scrape_many" => arguments
             .get("urls")
@@ -848,7 +885,11 @@ fn one_url(value: Option<&Value>) -> Vec<String> {
 }
 
 fn pages_from(value: &Value) -> Vec<ResearchPage> {
-    let Some(rows) = value.get("results").and_then(Value::as_array) else {
+    let Some(rows) = value
+        .get("results")
+        .or_else(|| value.get("papers"))
+        .and_then(Value::as_array)
+    else {
         return Vec::new();
     };
     rows.iter()
@@ -1049,6 +1090,38 @@ mod tests {
             vec![ResearchEvent::Reading(
                 "https://arxiv.org/abs/3".to_string()
             )]
+        );
+        let paper_read =
+            research_tool_events("paper_read", &json!({"arxiv_id": "2312.10997"}), None);
+        assert_eq!(
+            paper_read,
+            vec![ResearchEvent::Reading(
+                "https://arxiv.org/abs/2312.10997".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn paper_search_reports_papers_as_sources() {
+        let args = json!({"query": "evolutionary novelty"});
+        let done = research_tool_events(
+            "paper_search",
+            &args,
+            Some(&json!({
+                "papers": [
+                    {"title": "Evo Paper", "url": "https://arxiv.org/abs/2401.00001"}
+                ]
+            })),
+        );
+        assert_eq!(
+            done,
+            vec![ResearchEvent::Sources {
+                query: "evolutionary novelty".to_string(),
+                pages: vec![ResearchPage {
+                    title: "Evo Paper".to_string(),
+                    url: "https://arxiv.org/abs/2401.00001".to_string(),
+                }],
+            }]
         );
     }
 

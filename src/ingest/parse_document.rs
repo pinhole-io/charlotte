@@ -9,6 +9,7 @@ use docx_rs::{
 use serde_json::{Value, json};
 
 use crate::error::CharlotteError;
+use crate::ingest::pdf::{PdfExtractOptions, extract_pdf_markdown};
 
 pub const DOCUMENT_MAX_MARKDOWN_CHARS_DEFAULT: usize = 64_000;
 
@@ -256,9 +257,21 @@ fn parse_document_bytes_with_content_type(
         }));
     };
 
+    let mut pdf_note: Option<String> = None;
+    let mut pdf_truncated = false;
     let markdown = match format {
-        DocumentFormat::Pdf => pdf_extract::extract_text_from_mem(bytes)
-            .map_err(|e| CharlotteError::msg(format!("pdf parse failed: {e}")))?,
+        DocumentFormat::Pdf => {
+            let parsed = extract_pdf_markdown(
+                bytes,
+                &PdfExtractOptions {
+                    max_markdown_chars: max_markdown_chars.max(1),
+                    ..Default::default()
+                },
+            )?;
+            pdf_truncated = parsed.truncated;
+            pdf_note = parsed.note;
+            parsed.markdown
+        }
         DocumentFormat::Html => {
             let html = std::str::from_utf8(bytes)
                 .map_err(|e| CharlotteError::msg(format!("HTML is not valid UTF-8: {e}")))?;
@@ -267,7 +280,8 @@ fn parse_document_bytes_with_content_type(
         DocumentFormat::Docx => docx_markdown(bytes)?,
         DocumentFormat::Spreadsheet => spreadsheet_markdown(bytes)?,
     };
-    let (markdown, truncated) = truncate_markdown(markdown, max_markdown_chars);
+    let (markdown, char_truncated) = truncate_markdown(markdown, max_markdown_chars);
+    let truncated = pdf_truncated || char_truncated;
     let format_name = if format == DocumentFormat::Spreadsheet {
         extension(source).unwrap_or_else(|| format.as_str().to_string())
     } else {
@@ -281,9 +295,8 @@ fn parse_document_bytes_with_content_type(
         "truncated": truncated,
         "max_markdown_chars": max_markdown_chars.max(1),
     });
-    if format == DocumentFormat::Pdf && result["markdown"].as_str().is_some_and(str::is_empty) {
-        result["note"] =
-            json!("PDF has no extractable text layer; it may be scanned and require OCR.");
+    if let Some(note) = pdf_note {
+        result["note"] = json!(note);
     }
     Ok(result)
 }

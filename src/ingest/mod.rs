@@ -16,6 +16,8 @@ pub(crate) mod extract;
 pub(crate) mod markdown;
 #[cfg(feature = "documents")]
 pub(crate) mod parse_document;
+#[cfg(feature = "pdf")]
+pub mod pdf;
 pub(crate) mod safe_fetch;
 pub(crate) mod validate;
 

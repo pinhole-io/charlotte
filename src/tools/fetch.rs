@@ -75,6 +75,16 @@ pub async fn fetch_url(
     if !(200..300).contains(&resp.status) {
         return Ok(failure("request failed", Some(resp.status)));
     }
+    if looks_like_pdf(resp.content_type.as_deref(), &resp.body) {
+        return Ok(json!({
+            "ok": false,
+            "error": "pdf_not_supported",
+            "status": resp.status,
+            "url": resp.final_url,
+            "content_type": resp.content_type,
+            "message": "URL returned a PDF document; fetch only extracts HTML and plain text. Use paper_read or parse_document instead.",
+        }));
+    }
     let raw = String::from_utf8_lossy(&resp.body);
     let html = looks_like_html(resp.content_type.as_deref(), &raw);
     let detect_type = if html {
@@ -115,6 +125,15 @@ fn extract_body(body: &[u8], content_type: Option<&str>) -> Result<(String, bool
         raw.into_owned()
     };
     Ok((text, truncated))
+}
+
+fn looks_like_pdf(content_type: Option<&str>, body: &[u8]) -> bool {
+    let trimmed = body
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &body[idx..]);
+    trimmed.starts_with(b"%PDF-")
+        || content_type.is_some_and(|value| value.to_ascii_lowercase().contains("application/pdf"))
 }
 
 fn looks_like_html(content_type: Option<&str>, body: &str) -> bool {
@@ -187,5 +206,34 @@ mod tests {
         assert!(parse_fetch_url("https://user:pass@example.com/").is_err());
         assert!(parse_fetch_url("file:///etc/passwd").is_err());
         assert!(parse_fetch_url("https://example.com/ok").is_ok());
+    }
+
+    #[tokio::test]
+    async fn fetch_url_rejects_pdf_clearly() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/paper.pdf"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/pdf")
+                    .set_body_bytes(b"%PDF-1.4\n%binary".to_vec()),
+            )
+            .mount(&server)
+            .await;
+
+        let http = crate::config::http_client_from_env().expect("http");
+        let policy = UrlPolicy {
+            allow_host_suffixes: vec!["127.0.0.1".to_string()],
+            block_private_ips: false,
+        };
+        let out = fetch_url(&http, &policy, &format!("{}/paper.pdf", server.uri()))
+            .await
+            .expect("fetch_url");
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["error"], "pdf_not_supported");
+        assert!(out["message"].as_str().unwrap().contains("PDF"));
     }
 }

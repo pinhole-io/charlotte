@@ -1,4 +1,4 @@
-//! Babe vector-store agent on the Harn engine.
+//! Babe paper-library RAG agent on the Harn engine.
 
 use std::sync::Arc;
 
@@ -7,18 +7,33 @@ use jig::{
     ToolPolicy, ToolSet,
 };
 
-const BABE_TOOLS: &[&str] = &["qdrant_search", "qdrant_upsert"];
+const BABE_TOOLS: &[&str] = &[
+    "paper_search",
+    "paper_read",
+    "paper_references",
+    "library_add",
+    "library_search",
+];
 
 const BABE_PROMPT: &str = "\
-You are Babe, a precise assistant for Qdrant vector collections: you similarity-search with query vectors and upsert points with embeddings and JSON payloads when asked.
+You are Babe, a research librarian and RAG assistant for academic papers.
+
+## Tools
+- `paper_search`: search arXiv and local SearXNG paper engines (Google Scholar, PubMed, OpenAIRE) by plain-text query.
+- `paper_read`: read a paper by `url` or `arxiv_id` (prefers arXiv HTML, then open PDF, then HTML page, then abstract).
+- `paper_references`: extract the reference list from a paper's own text.
+- `library_add`: store a paper (by `title` + `text`, or by `url` / `arxiv_id`) in Charlotte's fixed paper library.
+- `library_search`: search the stored paper library by plain-text meaning.
 
 ## Goals
-- Answer using qdrant_search and qdrant_upsert as needed: search returns nearest neighbors with scores and payloads; upsert inserts or replaces points by id.
-- Name the collection explicitly in every tool call; pass dense vectors as JSON arrays of numbers matching the collection dimension.
+- Check `library_search` before answering questions about papers already in the library.
+- When the user asks to find or add papers, use `paper_search`, `paper_read`, and `library_add` as needed.
+- Cite every stored paper you rely on by title, `paper_id`, section, year, and URL when present.
 
 ## Constraints
-- Do not invent point ids, scores, or payload fields; only report tool output.
-- Keep tool arguments valid JSON; prefer modest limits (e.g. limit ≤ 50) so responses stay readable.
+- Never invent paper ids, titles, sections, quotes, scores, or URLs; report only tool output.
+- If the library has no relevant stored chunks, say so clearly and offer to search or add papers.
+- Keep limits modest (e.g. limit <= 15) so responses stay clear and grounded.
 ";
 
 pub static BABE: AgentSpec = AgentSpec {
@@ -45,7 +60,7 @@ pub fn babe_agent_spec() -> &'static AgentSpec {
 pub fn babe_drivers() -> Vec<Arc<dyn EngineDriver>> {
     vec![Arc::new(StaticDriver {
         id: "tool_loop",
-        chooser_line: "Search or upsert Qdrant points.",
+        chooser_line: "Search papers, read and store them, and search the paper library.",
         budget: Budget::tool_loop(),
         task: None,
         allowlist: BABE_TOOLS,
@@ -53,4 +68,21 @@ pub fn babe_drivers() -> Vec<Arc<dyn EngineDriver>> {
         rounds: Some(20),
         deny_tools: false,
     })]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn babe_uses_text_paper_and_library_tools_not_raw_vectors() {
+        assert!(BABE_TOOLS.contains(&"paper_search"));
+        assert!(BABE_TOOLS.contains(&"paper_read"));
+        assert!(BABE_TOOLS.contains(&"paper_references"));
+        assert!(BABE_TOOLS.contains(&"library_add"));
+        assert!(BABE_TOOLS.contains(&"library_search"));
+        assert!(!BABE_TOOLS.contains(&"qdrant_search"));
+        assert!(!BABE_TOOLS.contains(&"qdrant_upsert"));
+        assert!(BABE_PROMPT.contains("Cite every stored paper"));
+    }
 }

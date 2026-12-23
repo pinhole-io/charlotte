@@ -2,11 +2,15 @@
 
 mod agentic;
 mod fetch;
+#[cfg(feature = "library")]
+mod library;
 mod llm;
 mod logging;
 mod map;
 mod names;
 mod page;
+#[cfg(feature = "papers")]
+mod papers;
 #[cfg(feature = "documents")]
 mod parse;
 mod scrape;
@@ -34,6 +38,8 @@ use agentic::AgenticCrawlTool;
 use fetch::FetchTool;
 
 pub use fetch::fetch_url;
+#[cfg(feature = "library")]
+pub use library::register_library_tools;
 use llm::{ExtractTool, SummarizeTool};
 use logging::{charlotte_browser_tool_policy, register_browser_tool, wrap_browser_tool};
 use map::MapTool;
@@ -48,6 +54,10 @@ use page::{
     ConsoleMessagesTool, ListLinksTool, ListTabsTool, NetworkRequestsTool, PageContentTool,
     PageMarkdownTool, ScreenshotTool, WaitForTool,
 };
+#[cfg(feature = "papers")]
+pub use papers::register_paper_tools;
+#[cfg(feature = "papers")]
+pub(crate) use papers::{paper_read_tool, paper_search_tool};
 #[cfg(feature = "documents")]
 use parse::ParseDocumentTool;
 use scrape::ScrapeManyTool;

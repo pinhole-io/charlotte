@@ -1,4 +1,4 @@
-//! Babe agent example: Qdrant tools only (no browser).
+//! Babe agent example: paper search, reading, and searchable Qdrant library (no browser).
 //!
 //! Requires a running Qdrant instance and `OPENAI_API_KEY`.
 //!
@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use charlotte::agents::babe::babe_agent_spec;
 use charlotte::agents::charlotte::prepare_completer;
-use charlotte::{http_client_from_env, register_charlotte_qdrant_tools};
+use charlotte::{
+    DEFAULT_PAPERS_COLLECTION, PaperLibrary, SuperGlueEmbedder, http_client_from_env,
+    register_library_tools, register_paper_tools, search_config_from_env, url_policy_from_env,
+};
 use jig::{AgentRunner, StreamPiece, TurnInput, VerifierRegistry, WorkflowRegistry};
 use qdrant_client::Qdrant;
 use superglue::chat::ChatOptions;
@@ -44,8 +47,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "gpt-5.4-nano-2026-03-17-mini".to_string());
 
     let http = http_client_from_env()?;
+    let search_config = search_config_from_env()?;
+    let policy = url_policy_from_env();
+    let embedder = Arc::new(SuperGlueEmbedder::from_env(http.clone())?);
+    let library = Arc::new(PaperLibrary::new(
+        Arc::new(client),
+        DEFAULT_PAPERS_COLLECTION,
+        embedder,
+    )?);
+
     let tools = superglue::tools::ToolRegistry::new();
-    register_charlotte_qdrant_tools(&tools, &client).await?;
+    register_paper_tools(&tools, &http, &search_config, &policy).await?;
+    register_library_tools(&tools, library, &http, &policy).await?;
 
     let spec = babe_agent_spec();
     let opts = ChatOptions {
@@ -64,8 +77,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let verifiers = VerifierRegistry::with_builtins();
 
     println!(
-        "Babe (example) — Qdrant tools only. Type exit or quit.\n\
-         Qdrant: {qdrant_url}\n"
+        "Babe (example) — paper library RAG. Type exit or quit.\n\
+         Qdrant: {qdrant_url} (collection {DEFAULT_PAPERS_COLLECTION})\n"
     );
 
     let mut transcript: Vec<ChatMessage> = Vec::new();
