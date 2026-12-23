@@ -36,9 +36,7 @@ use superglue::http::{ClientConfig, HttpClient};
 use crate::browser::url_policy::UrlPolicy;
 use crate::browser::{BrowserBackendKind, BrowserConfig};
 use crate::error::CharlotteError;
-use crate::search::{
-    DEFAULT_SEARXNG_URL, SearchBackendKind, SearchConfig, searxng_request_timeout_from_env,
-};
+use crate::search::{DEFAULT_SEARXNG_URL, SearchBackendKind, SearchConfig};
 
 pub const DEFAULT_CDP_ENDPOINT: &str = "http://127.0.0.1:9222";
 
@@ -143,8 +141,26 @@ pub fn apply_browser_config_from_env(mut c: BrowserConfig) -> BrowserConfig {
 
 /// Search backend config from `CHARLOTTE_SEARCH_BACKEND` and `CHARLOTTE_SEARXNG_URL`.
 pub fn search_config_from_env() -> Result<SearchConfig, CharlotteError> {
-    let backend = match std::env::var("CHARLOTTE_SEARCH_BACKEND") {
-        Ok(raw) => {
+    search_config_from_values(
+        std::env::var("CHARLOTTE_SEARCH_BACKEND").ok().as_deref(),
+        std::env::var("CHARLOTTE_SEARXNG_URL").ok().as_deref(),
+        std::env::var("CHARLOTTE_WEB_SEARCH_COOLDOWN_SECS")
+            .ok()
+            .as_deref(),
+        std::env::var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn search_config_from_values(
+    backend_raw: Option<&str>,
+    searxng_url_raw: Option<&str>,
+    cooldown_raw: Option<&str>,
+    timeout_raw: Option<&str>,
+) -> Result<SearchConfig, CharlotteError> {
+    let backend = match backend_raw {
+        Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 SearchBackendKind::Searxng
@@ -156,10 +172,10 @@ pub fn search_config_from_env() -> Result<SearchConfig, CharlotteError> {
                 })?
             }
         }
-        Err(_) => SearchBackendKind::Searxng,
+        None => SearchBackendKind::Searxng,
     };
-    let searxng_base_url = match std::env::var("CHARLOTTE_SEARXNG_URL") {
-        Ok(raw) => {
+    let searxng_base_url = match searxng_url_raw {
+        Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 DEFAULT_SEARXNG_URL.to_string()
@@ -167,21 +183,29 @@ pub fn search_config_from_env() -> Result<SearchConfig, CharlotteError> {
                 trimmed.to_string()
             }
         }
-        Err(_) => DEFAULT_SEARXNG_URL.to_string(),
+        None => DEFAULT_SEARXNG_URL.to_string(),
     };
     let mut web_search_cooldown = std::time::Duration::from_secs(20);
-    if let Some(secs) = env_u64("CHARLOTTE_WEB_SEARCH_COOLDOWN_SECS") {
+    if let Some(secs) = cooldown_raw.and_then(|raw| raw.parse().ok()) {
         web_search_cooldown = std::time::Duration::from_secs(secs);
     }
     Ok(
         SearchConfig::new(backend, searxng_base_url, web_search_cooldown)
-            .with_searxng_request_timeout(searxng_request_timeout_from_env()?),
+            .with_searxng_request_timeout(crate::search::searxng_request_timeout_from_value(
+                timeout_raw,
+            )?),
     )
 }
 
 /// Parse browser backend from `CHARLOTTE_BROWSER_BACKEND` with default `playwright`.
 pub fn browser_backend_kind_from_env() -> Result<BrowserBackendKind, CharlotteError> {
-    let Ok(raw) = std::env::var("CHARLOTTE_BROWSER_BACKEND") else {
+    browser_backend_kind_from_value(std::env::var("CHARLOTTE_BROWSER_BACKEND").ok().as_deref())
+}
+
+pub(crate) fn browser_backend_kind_from_value(
+    raw: Option<&str>,
+) -> Result<BrowserBackendKind, CharlotteError> {
+    let Some(raw) = raw else {
         return Ok(BrowserBackendKind::Playwright);
     };
     let trimmed = raw.trim();
@@ -198,7 +222,11 @@ pub fn browser_backend_kind_from_env() -> Result<BrowserBackendKind, CharlotteEr
 /// CDP endpoint from `CHARLOTTE_CDP_ENDPOINT`, or Charlotte's default local endpoint.
 #[must_use]
 pub fn cdp_endpoint_from_env() -> Option<String> {
-    let Ok(raw) = std::env::var("CHARLOTTE_CDP_ENDPOINT") else {
+    cdp_endpoint_from_value(std::env::var("CHARLOTTE_CDP_ENDPOINT").ok().as_deref())
+}
+
+pub(crate) fn cdp_endpoint_from_value(raw: Option<&str>) -> Option<String> {
+    let Some(raw) = raw else {
         return Some(DEFAULT_CDP_ENDPOINT.to_string());
     };
     let trimmed = raw.trim();
@@ -211,56 +239,31 @@ pub fn cdp_endpoint_from_env() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, OnceLock};
-
     use super::*;
     use crate::search::{DEFAULT_SEARXNG_URL, SearchBackendKind};
 
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
-
     #[test]
     fn browser_backend_defaults_to_playwright() {
-        let _guard = env_lock().lock().expect("env lock");
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::remove_var("CHARLOTTE_BROWSER_BACKEND");
-        }
-        let kind = browser_backend_kind_from_env().expect("default backend");
+        let kind = browser_backend_kind_from_value(None).expect("default backend");
         assert_eq!(kind, BrowserBackendKind::Playwright);
     }
 
     #[test]
     fn browser_backend_parses_obscura_and_cdp_alias() {
-        let _guard = env_lock().lock().expect("env lock");
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::set_var("CHARLOTTE_BROWSER_BACKEND", "obscura");
-        }
         assert_eq!(
-            browser_backend_kind_from_env().expect("obscura backend"),
+            browser_backend_kind_from_value(Some("obscura")).expect("obscura backend"),
             BrowserBackendKind::ObscuraCdp
         );
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::set_var("CHARLOTTE_BROWSER_BACKEND", "cdp");
-        }
         assert_eq!(
-            browser_backend_kind_from_env().expect("cdp backend"),
+            browser_backend_kind_from_value(Some("cdp")).expect("cdp backend"),
             BrowserBackendKind::ObscuraCdp
         );
     }
 
     #[test]
     fn browser_backend_rejects_unknown_value() {
-        let _guard = env_lock().lock().expect("env lock");
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::set_var("CHARLOTTE_BROWSER_BACKEND", "unknown");
-        }
-        let err = browser_backend_kind_from_env().expect_err("unknown backend should fail");
+        let err = browser_backend_kind_from_value(Some("unknown"))
+            .expect_err("unknown backend should fail");
         assert!(
             err.to_string()
                 .contains("unsupported CHARLOTTE_BROWSER_BACKEND"),
@@ -270,35 +273,23 @@ mod tests {
 
     #[test]
     fn cdp_endpoint_trims_and_defaults_empty() {
-        let _guard = env_lock().lock().expect("env lock");
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::set_var("CHARLOTTE_CDP_ENDPOINT", "  http://127.0.0.1:9222  ");
-        }
         assert_eq!(
-            cdp_endpoint_from_env(),
+            cdp_endpoint_from_value(Some("  http://127.0.0.1:9222  ")),
             Some("http://127.0.0.1:9222".to_string())
         );
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::set_var("CHARLOTTE_CDP_ENDPOINT", "   ");
-        }
         assert_eq!(
-            cdp_endpoint_from_env(),
+            cdp_endpoint_from_value(Some("   ")),
+            Some(DEFAULT_CDP_ENDPOINT.to_string())
+        );
+        assert_eq!(
+            cdp_endpoint_from_value(None),
             Some(DEFAULT_CDP_ENDPOINT.to_string())
         );
     }
 
     #[test]
     fn search_config_defaults_to_searxng() {
-        let _guard = env_lock().lock().expect("env lock");
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::remove_var("CHARLOTTE_SEARCH_BACKEND");
-            std::env::remove_var("CHARLOTTE_SEARXNG_URL");
-            std::env::remove_var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS");
-        }
-        let cfg = search_config_from_env().expect("search config");
+        let cfg = search_config_from_values(None, None, None, None).expect("search config");
         assert_eq!(cfg.backend, SearchBackendKind::Searxng);
         assert_eq!(cfg.searxng_base_url, DEFAULT_SEARXNG_URL);
         assert_eq!(
@@ -309,38 +300,21 @@ mod tests {
 
     #[test]
     fn search_config_reads_searxng_request_timeout() {
-        let _guard = env_lock().lock().expect("env lock");
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::remove_var("CHARLOTTE_SEARCH_BACKEND");
-            std::env::set_var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS", " 45 ");
-        }
-        let cfg = search_config_from_env().expect("search config");
+        let cfg = search_config_from_values(None, None, None, Some(" 45 ")).expect("search config");
         assert_eq!(cfg.searxng_request_timeout, Duration::from_secs(45));
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::set_var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS", "0");
-        }
-        let err = search_config_from_env().expect_err("zero timeout should fail");
+        let err = search_config_from_values(None, None, None, Some("0"))
+            .expect_err("zero timeout should fail");
         assert!(
             err.to_string()
                 .contains("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS"),
             "unexpected error: {err}"
         );
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::remove_var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS");
-        }
     }
 
     #[test]
     fn search_config_parses_browser_backend() {
-        let _guard = env_lock().lock().expect("env lock");
-        // SAFETY: tests in this module guard process env mutation with a global lock.
-        unsafe {
-            std::env::set_var("CHARLOTTE_SEARCH_BACKEND", "browser");
-        }
-        let cfg = search_config_from_env().expect("search config");
+        let cfg =
+            search_config_from_values(Some("browser"), None, None, None).expect("search config");
         assert_eq!(cfg.backend, SearchBackendKind::Browser);
     }
 }

@@ -348,21 +348,44 @@ pub async fn ask_clarifying_questions(
     .await
 }
 
+/// Callbacks the desk uses while a research graph runs.
+pub struct ResearchGraphWatch<N, P, E>
+where
+    N: Fn(ResearchNode),
+    P: Fn(&str),
+    E: Fn(ResearchEvent) + Send + Sync + 'static,
+{
+    /// Called when the graph enters a node.
+    pub on_node: N,
+    /// Called with the current plan text.
+    pub on_plan: P,
+    /// Receives each phase, search, and page read.
+    pub on_event: E,
+}
+
 /// Run the live graph for one query and its clarifying answers.
 ///
 /// `tool_rounds` caps search and read, including the context pass.
 /// Plan stays at 1 round. Write stays at 2 rounds.
-/// `on_event` receives each phase, search, and page read.
-pub async fn run_research_graph(
+/// `watch` receives each phase, search, and page read.
+pub async fn run_research_graph<N, P, E>(
     query: &str,
     answers: &[(String, String)],
     cancel: CancellationToken,
     options: ChatOptions,
     tool_rounds: u32,
-    on_node: impl Fn(ResearchNode),
-    on_plan: impl Fn(&str),
-    on_event: impl Fn(ResearchEvent) + Send + Sync + 'static,
-) -> Result<String, CharlotteError> {
+    watch: ResearchGraphWatch<N, P, E>,
+) -> Result<String, CharlotteError>
+where
+    N: Fn(ResearchNode),
+    P: Fn(&str),
+    E: Fn(ResearchEvent) + Send + Sync + 'static,
+{
+    let ResearchGraphWatch {
+        on_node,
+        on_plan,
+        on_event,
+    } = watch;
     let http = http_client_from_env().map_err(|err| CharlotteError::msg(err.to_string()))?;
     let search = search_config_from_env()?;
     let browser_config = research_browser_config();

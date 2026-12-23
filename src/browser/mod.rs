@@ -547,25 +547,16 @@ pub(crate) fn tool_error(e: CharlotteError) -> superglue::tools::ToolInvokeError
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
-
     use super::*;
-
-    fn env_lock() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
 
     #[tokio::test]
     async fn from_config_uses_default_cdp_endpoint_for_obscura_backend() {
-        let _guard = env_lock().lock().await;
-        // SAFETY: this test serializes env mutation with a global lock.
-        unsafe {
-            std::env::set_var("CHARLOTTE_BROWSER_BACKEND", "obscura");
-            std::env::remove_var("CHARLOTTE_CDP_ENDPOINT");
-        }
+        let kind = crate::config::browser_backend_kind_from_value(Some("obscura"))
+            .expect("obscura backend");
+        assert_eq!(kind, BrowserBackendKind::ObscuraCdp);
+        let endpoint = crate::config::cdp_endpoint_from_value(None).expect("default CDP endpoint");
         // This should no longer fail due to missing endpoint config.
-        match BrowserHandle::from_config(BrowserConfig::default()).await {
+        match BrowserHandle::connect_over_cdp(BrowserConfig::default(), &endpoint).await {
             Ok(handle) => {
                 let backend = handle.backend_id().await.expect("backend id");
                 assert_eq!(backend, "obscura-cdp");

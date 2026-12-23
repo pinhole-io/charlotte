@@ -20,7 +20,17 @@ pub const DEFAULT_SEARXNG_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 ///
 /// A value of `0` or a non-integer is an error. The variable is `CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS`.
 pub fn searxng_request_timeout_from_env() -> Result<Duration, CharlotteError> {
-    let Ok(raw) = std::env::var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS") else {
+    searxng_request_timeout_from_value(
+        std::env::var("CHARLOTTE_SEARXNG_REQUEST_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+pub(crate) fn searxng_request_timeout_from_value(
+    raw: Option<&str>,
+) -> Result<Duration, CharlotteError> {
+    let Some(raw) = raw else {
         return Ok(DEFAULT_SEARXNG_REQUEST_TIMEOUT);
     };
     let trimmed = raw.trim();

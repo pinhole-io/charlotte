@@ -116,7 +116,7 @@ async fn throttled_arxiv_get(
         }
     }
     let first = client.get(url).await;
-    let outcome = match first {
+    match first {
         Ok(bytes) => {
             *next_allowed = Some(Instant::now() + ARXIV_MIN_INTERVAL);
             Ok(bytes.to_vec())
@@ -146,8 +146,7 @@ async fn throttled_arxiv_get(
             *next_allowed = Some(Instant::now() + ARXIV_MIN_INTERVAL);
             Err(CharlotteError::msg(format!("arXiv request failed: {err}")))
         }
-    };
-    outcome
+    }
 }
 
 /// Parse an arXiv Atom XML response into normalized [`Paper`] entries.
