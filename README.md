@@ -109,8 +109,8 @@ For a single page after navigate, prefer `page_markdown`. Pass `focus` to rank m
 | --- | --- | --- |
 | `full` | yes | CLI, `pdf`, `papers`, `library`, `documents`, Notepad, and Qdrant |
 | `cli` | through `full` | The `charlotte` binary |
-| `pdf` | through `full` | PDF to Markdown reader (`pdf_oxide`) with size and page limits |
-| `papers` | through `full` | arXiv and SearXNG paper search, paper reader, reference parser, and `find_prior_work`. Enables `pdf`. |
+| `pdf` | through `full` | Reader that converts PDF bytes to Markdown (`pdf_oxide`) with size and page limits |
+| `papers` | through `full` | Paper search on arXiv and SearXNG, paper reader, parser for cited references, and `find_prior_work`. Enables `pdf`. |
 | `library` | through `full` | Searchable `PaperLibrary` Qdrant collection (`charlotte_papers`) and Babe RAG tools. Enables `papers` and `qdrant`. |
 | `documents` | through `full` | Office and zip parsers. Enables `pdf`. |
 | `notepad` | through `full` | Session notepad and offload hooks |
@@ -174,7 +174,7 @@ Set `CHARLOTTE_SEARCH_BACKEND=browser` to scrape HTML search results through the
 
 - **`pdf` feature.** `pdf_oxide` converts PDF bytes to Markdown with bounded file size and page count. `fetch` rejects PDF responses with a clear error instead of returning raw bytes.
 - **`papers` feature.** `paper_search` queries arXiv directly (one shared 3-second limiter across all runs) and local SearXNG across explicit engines (`google scholar`, `pubmed`, `openairepublications`). OpenAlex and Semantic Scholar are excluded.
-- **Paper reading and prior work.** `paper_read` tries arXiv HTML first, then an open PDF, then the abstract. `paper_references` extracts cited links and identifiers. `find_prior_work` searches papers and web pages, ranks abstracts by meaning, reads the top 3 papers, and flags incomplete sources.
+- **Paper reading and prior work.** `paper_read` tries arXiv HTML first, then an open PDF, then the abstract. `paper_references` extracts cited links and identifiers. `find_prior_work` extracts concise keywords, searches papers and web pages, ranks abstracts by meaning, reads the top 3 papers, and flags incomplete sources.
 - **`library` feature and Babe.** `PaperLibrary` stores embedded sections in the fixed `charlotte_papers` Qdrant collection. `library_add` and `library_search` accept plain text without exposing a collection parameter. Babe uses these five paper and library tools instead of raw vector tools.
 
 ## URL policy
