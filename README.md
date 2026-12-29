@@ -326,6 +326,7 @@ Browser and search variables are in [Browser backends](#browser-backends) and [S
 ```bash
 cargo fmt
 cargo clippy --all-targets --all-features -- -D warnings
+bash scripts/check-max-lines.sh
 cargo test
 cargo test --no-default-features --features harn
 ```
