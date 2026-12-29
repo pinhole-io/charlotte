@@ -115,6 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 history: &[],
                 transcript: &transcript,
                 user_text: line,
+                stable: &[],
                 volatile: &[],
                 cancel: superglue::cancel::CancellationToken::new(),
                 single: true,

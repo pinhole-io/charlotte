@@ -726,6 +726,7 @@ async fn run_node(
             history: &[],
             transcript: &[],
             user_text: user,
+            stable: &[],
             volatile: &volatile,
             cancel,
             single: true,

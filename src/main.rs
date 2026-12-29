@@ -375,6 +375,7 @@ async fn run_turn(
             history: &[],
             transcript,
             user_text,
+            stable: &[],
             volatile,
             cancel,
             single: true,
