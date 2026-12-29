@@ -709,6 +709,8 @@ async fn run_node(
     }) as Arc<dyn jig::EngineDriver>];
     let workflows = WorkflowRegistry::with_chat(rounds);
     let verifiers = VerifierRegistry::with_builtins();
+    // Nodes with the same tools share one cached system prompt, so the node
+    // instruction travels in the turn context.
     let volatile = vec![instruction.to_string()];
     let thinking = options
         .reasoning_effort
@@ -761,6 +763,9 @@ fn graph_completer(http: &HttpClient, options: &ChatOptions) -> SuperGlueComplet
         .with_mode(ApiMode::ChatCompletions)
         .with_base_url(options.base_url.clone());
     completer.set_credentials(credentials);
+    #[cfg(test)]
+    let _scoped =
+        tests::CACHE_HOOK.try_with(|(log, prompt)| log.install(&completer, prompt.clone()));
     completer
 }
 
@@ -1326,5 +1331,148 @@ mod tests {
             ]
         );
         assert_eq!(text, "Writing");
+    }
+
+    tokio::task_local! {
+        pub(super) static CACHE_HOOK: (jig::cache_eval::UsageLog, jig::cache_eval::EvalPrompt);
+    }
+
+    async fn searxng() -> (wiremock::MockServer, SearchConfig) {
+        use wiremock::matchers::path;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(path("/search"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "title": "Harbor weather",
+                    "url": "https://www.apple.com/",
+                    "content": "The harbor code is QX-82.",
+                    "engine": "duckduckgo"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let config = SearchConfig::new(
+            SearchBackendKind::Searxng,
+            server.uri(),
+            std::time::Duration::ZERO,
+        );
+        (server, config)
+    }
+
+    async fn nodes(
+        options: &ChatOptions,
+        search: &SearchConfig,
+        task: &str,
+        log: Option<&jig::cache_eval::UsageLog>,
+    ) -> Result<Vec<(ResearchNode, String)>, CharlotteError> {
+        let http = http_client_from_env().map_err(|err| CharlotteError::msg(err.to_string()))?;
+        let cancel = CancellationToken::new();
+        let browser_config = BrowserConfig::default();
+        let mut browser = None;
+        let on_event: ResearchSink = Arc::new(|_| {});
+        let mut live = Live {
+            cancel: &cancel,
+            task,
+            http: &http,
+            options,
+            tool_rounds: 4,
+            search,
+            browser_config: &browser_config,
+            browser: &mut browser,
+            on_event: &on_event,
+        };
+        let mut prior = String::new();
+        let mut out = Vec::new();
+        for node in [
+            ResearchNode::Plan,
+            ResearchNode::Search,
+            ResearchNode::Write,
+        ] {
+            if let Some(log) = log {
+                log.label(format!("{task} {}", node.phase()));
+            }
+            let output = live_step(&mut live, node, &prior).await?;
+            prior = join_prior(&prior, node, &output.text);
+            out.push((node, output.text));
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn cache_eval_research_nodes_reuse_each_node_prefix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use jig::cache_eval::{CaptureServer, Reply, check_turns};
+
+        let server = CaptureServer::start(|_, call| {
+            if !call.has_tools() {
+                return Reply::text(
+                    json!({ "needs_context": false, "plan": "Find the harbor code." }).to_string(),
+                );
+            }
+            let start = call.current_user_index().unwrap_or(0);
+            if call.history[start..].iter().any(|s| s.tool_result) {
+                Reply::text("Harbor weather https://www.apple.com/")
+            } else {
+                Reply::tool("web_search", json!({ "query": "harbor code" }))
+            }
+        })
+        .await?;
+        let (search_server, search) = searxng().await;
+        let options = research_chat_options_from("test-key", server.url(), "", 4, None)?;
+        let mut per_node: [Vec<Vec<jig::cache_eval::Captured>>; 3] = Default::default();
+        for task in ["What is the harbor code?", "Who runs the harbor?"] {
+            nodes(&options, &search, task, None).await?;
+            let calls = server.take();
+            jig::cache_eval::check_calls(&calls, 4)?;
+            per_node[0].push(calls[..1].to_vec());
+            per_node[1].push(calls[1..3].to_vec());
+            per_node[2].push(calls[3..].to_vec());
+        }
+        for (name, turns) in ["plan", "search", "write"].iter().zip(&per_node) {
+            check_turns(&format!("charlotte {name} node"), turns, 4)?;
+        }
+        let (plan, write) = (&per_node[0][0][0], &per_node[2][0][0]);
+        assert_eq!(plan.system_text(), write.system_text());
+        assert_eq!(plan.prompt_cache_key, write.prompt_cache_key);
+        assert!(
+            plan.turn_context()
+                .unwrap_or_default()
+                .contains(PLAN_INSTRUCTION)
+        );
+        let searches = search_server.received_requests().await.unwrap_or_default();
+        assert_eq!(searches.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "calls live providers"]
+    async fn cache_eval_live_research_nodes() -> Result<(), Box<dyn std::error::Error>> {
+        use jig::cache_eval::{EvalPrompt, UsageLog, check_context_followed};
+
+        let key = std::env::var("OPENAI_API_KEY")?;
+        let base = std::env::var("OPENAI_BASE_URL").unwrap_or_default();
+        let options = research_chat_options_from(&key, &base, "", 4, None)?;
+        let (search_server, search) = searxng().await;
+        let log = UsageLog::default();
+        let hook = (log.clone(), EvalPrompt::new());
+        let tasks = [
+            "What is the harbor code? Search only web_search.",
+            "Which code does the harbor use? Search only web_search.",
+        ];
+        CACHE_HOOK
+            .scope(hook, async {
+                for task in tasks {
+                    let out = nodes(&options, &search, task, Some(&log)).await?;
+                    let written = &out[2].1;
+                    assert!(written.contains("QX-82"), "{written}");
+                    check_context_followed(written)?;
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+            .await?;
+        let searches = search_server.received_requests().await.unwrap_or_default();
+        assert!(searches.len() >= 2, "web_search did not run in each pass");
+        log.finish("charlotte research nodes")?;
+        Ok(())
     }
 }
