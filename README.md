@@ -10,6 +10,8 @@ Charlotte launches Chromium through [playwright-rs](https://crates.io/crates/pla
 
 [Quick start](#quick-start) · [Install](#install) · [Search](#search-backend) · [URL policy](#url-policy) · [Examples](#examples)
 
+Writing: [Browser tools for an agent should start turned off](https://blog.nyoung.dev/posts/browser-tools-should-start-turned-off/) · [Give the browser agent a menu instead of a blank page](https://blog.nyoung.dev/posts/give-the-crawler-a-menu/)
+
 ## Contents
 
 - [Requirements](#requirements)
