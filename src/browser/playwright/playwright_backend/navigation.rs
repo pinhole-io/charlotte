@@ -19,6 +19,7 @@ impl PlaywrightBackend {
                     browser: None,
                 }) => {
                     let context_result = if s.owns_context {
+                        let _ = s.context.unroute_all(None).await;
                         s.context.close().await.map_err(CharlotteError::from)
                     } else {
                         Ok(())
@@ -29,6 +30,7 @@ impl PlaywrightBackend {
                 }
                 None => {
                     if s.owns_context {
+                        let _ = s.context.unroute_all(None).await;
                         s.context.close().await?;
                     }
                 }

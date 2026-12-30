@@ -43,6 +43,9 @@ fn card_phase_is_the_node() {
     assert_eq!(ResearchNode::Search.phase(), "Searching");
     assert_eq!(ResearchNode::Read.phase(), "Reading");
     assert_eq!(ResearchNode::Write.phase(), "Writing");
+    assert_eq!(ResearchNode::Decompose.phase(), "Decomposing");
+    assert_eq!(ResearchNode::Investigate.phase(), "Investigating");
+    assert_eq!(ResearchNode::Harvest.phase(), "Harvesting");
 }
 
 #[test]

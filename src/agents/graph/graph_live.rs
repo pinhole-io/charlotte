@@ -173,6 +173,9 @@ pub(super) async fn live_step(
                 needs_context: false,
             })
         }
+        ResearchNode::Decompose | ResearchNode::Investigate | ResearchNode::Harvest => Err(
+            CharlotteError::msg("topic research stages run outside the single graph walk"),
+        ),
     }
 }
 

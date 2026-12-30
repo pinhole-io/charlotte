@@ -17,9 +17,10 @@ pub(super) async fn configure_context(
     context: &BrowserContext,
     config: &BrowserConfig,
 ) -> Result<(), CharlotteError> {
-    context
-        .set_default_navigation_timeout(config.navigation_timeout.as_millis() as f64)
-        .await;
+    // playwright-rs 0.10 implements context/page timeout setters by sending
+    // `setDefaultNavigationTimeoutNoReply`, which the bundled 1.58.2 driver
+    // does not define. Every Charlotte navigation already passes
+    // `config.navigation_timeout` on `goto`.
     if matches!(config.automation_profile, AutomationProfile::Stealth) {
         context.add_init_script(STEALTH_INIT_SCRIPT).await?;
     }

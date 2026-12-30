@@ -307,6 +307,7 @@ pub(crate) async fn scrape_in_fresh_context(
         max_markdown_chars,
     )
     .await;
+    let _ = context.unroute_all(None).await;
     let _ = context.close().await;
     match scraped {
         Ok(value) => Ok(value),

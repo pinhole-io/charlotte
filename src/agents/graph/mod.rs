@@ -33,6 +33,7 @@ use crate::tools::research_read_tools;
 mod event;
 mod graph_live;
 mod node;
+mod topic;
 mod types;
 
 #[cfg(test)]
@@ -40,6 +41,9 @@ use event::{phase_preview, research_tool_events};
 #[cfg(test)]
 use graph_live::live_step;
 pub use graph_live::run_research_graph;
+pub use topic::{
+    TopicResearchConfig, parse_topic_decomposition, run_topic_research, run_topic_research_with,
+};
 #[cfg(test)]
 use types::Live;
 pub use types::ResearchGraphWatch;
@@ -65,6 +69,9 @@ pub enum ResearchNode {
     Search,
     Read,
     Write,
+    Decompose,
+    Investigate,
+    Harvest,
 }
 
 impl ResearchNode {
@@ -78,6 +85,9 @@ impl ResearchNode {
             Self::Search => "Searching",
             Self::Read => "Reading",
             Self::Write => "Writing",
+            Self::Decompose => "Decomposing",
+            Self::Investigate => "Investigating",
+            Self::Harvest => "Harvesting",
         }
     }
 }
@@ -309,7 +319,10 @@ pub fn next_research_node(state: WalkState, needs_context: bool, thin: bool) -> 
             node: ResearchNode::Write,
             ..state
         },
-        ResearchNode::Write => return None,
+        ResearchNode::Write
+        | ResearchNode::Decompose
+        | ResearchNode::Investigate
+        | ResearchNode::Harvest => return None,
     })
 }
 

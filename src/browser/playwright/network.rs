@@ -16,15 +16,15 @@ pub(super) async fn install_network_policy(
                 let url = req.url();
                 let rt = req.resource_type();
                 if url_policy.check_resolved(url).await.is_err() {
-                    return route.abort(Some("blockedbyclient")).await;
+                    return finish_route(route.abort(Some("blockedbyclient")).await);
                 }
                 if block_trackers && blocklist::url_looks_like_tracker_or_ad(url) {
-                    return route.abort(Some("blockedbyclient")).await;
+                    return finish_route(route.abort(Some("blockedbyclient")).await);
                 }
                 if block_fonts && rt == "font" {
-                    return route.abort(Some("blockedbyclient")).await;
+                    return finish_route(route.abort(Some("blockedbyclient")).await);
                 }
-                route.continue_(None).await
+                finish_route(route.continue_(None).await)
             }
         })
         .await?;
@@ -212,4 +212,42 @@ pub(crate) fn resolve_href(base_url: &str, href: &str) -> String {
         .and_then(|b| b.join(href))
         .map(|u| u.to_string())
         .unwrap_or_else(|_| href.to_string())
+}
+
+/// Completes a route action, treating a closed page/context as success.
+///
+/// Scrapes close the page as soon as navigation finishes. In-flight handlers
+/// can still be waiting on DNS; aborting or continuing after that close is
+/// expected and should not surface as a warning.
+fn finish_route(result: Result<(), playwright_rs::Error>) -> Result<(), playwright_rs::Error> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if is_target_closed_error(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_target_closed_error(err: &playwright_rs::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("target page, context or browser has been closed")
+        || msg.contains("target closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_target_closed_error;
+
+    #[test]
+    fn closed_target_protocol_errors_are_recognized() {
+        let err = playwright_rs::Error::ProtocolError(
+            "Target page, context or browser has been closed".into(),
+        );
+        assert!(is_target_closed_error(&err));
+    }
+
+    #[test]
+    fn unrelated_protocol_errors_are_not_treated_as_closed() {
+        let err = playwright_rs::Error::ProtocolError("net::ERR_FAILED".into());
+        assert!(!is_target_closed_error(&err));
+    }
 }
