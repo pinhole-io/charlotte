@@ -39,11 +39,18 @@ pub use agentic_crawl::{
 };
 pub use agents::babe::babe_agent_spec;
 pub use agents::charlotte::{charlotte_agent_spec, charlotte_quick_agent_spec};
+#[cfg(feature = "papers")]
+pub use agents::graph::{
+    IdeaInvestigation, IdeaInvestigationRequest, IdeaNoveltyCheck, IdeaNoveltyMatch,
+    IdeaNoveltyVerdict, check_idea_novelty, check_idea_novelty_with, run_idea_investigation,
+    run_idea_investigation_with,
+};
 pub use agents::graph::{
     NodeOutput, ResearchEvent, ResearchGraphWatch, ResearchNode, ResearchPage, TopicResearchConfig,
     WalkState, ask_clarifying_questions, next_research_node, parse_plan_node, parse_read_node,
     research_browser_config, research_chat_options, research_chat_options_from, run_graph,
-    run_research_graph, run_topic_research, run_topic_research_with,
+    run_research_graph, run_research_graph_with, run_topic_research, run_topic_research_with,
+    run_topic_research_with_search,
 };
 pub use brief::{
     BriefGateDecision, BriefMode, BriefTaskShape, Citation, brief_search_context,
@@ -109,10 +116,12 @@ pub use library::{DEFAULT_PAPERS_COLLECTION, LibraryAddResult, LibraryHit, Paper
 pub use papers::{
     ALLOWED_PAPER_ENGINES, ARXIV_MIN_INTERVAL, DEFAULT_ARXIV_API_URL, Paper, PaperReadMethod,
     PaperReadResult, PaperReadTarget, PaperReference, PaperReferencesResult, PaperSearchOptions,
-    PaperSearchResult, PaperSourceFailure, PriorWorkMatch, PriorWorkOptions, PriorWorkResult,
-    canonical_paper_id, extract_arxiv_id, extract_references, fetch_arxiv_by_id, find_prior_work,
-    merge_and_dedupe_papers, normalize_doi, normalize_title, parse_arxiv_atom, read_paper,
-    read_paper_references, search_arxiv, search_papers, search_searxng_papers, strip_arxiv_version,
+    PaperSearchResult, PaperSourceFailure, PriorWorkClaim, PriorWorkMatch, PriorWorkOptions,
+    PriorWorkResult, PriorWorkSeed, canonical_paper_id, extract_arxiv_id, extract_references,
+    fetch_arxiv_by_id, find_prior_work, find_prior_work_batch, merge_and_dedupe_papers,
+    normalize_doi, normalize_title, parse_arxiv_atom, read_paper, read_paper_references,
+    require_typesafe_credentials, screen_idea_claim, search_arxiv, search_papers,
+    search_searxng_papers, strip_arxiv_version,
 };
 pub use pool::{BrowserPool, DEFAULT_BROWSER_POOL_CAP, default_browser_count};
 #[cfg(feature = "qdrant")]

@@ -1,6 +1,23 @@
 use super::*;
 
 impl Candidate {
+    pub(super) fn from_seed(title: &str, url: &str, source: &str) -> Self {
+        Self {
+            title: title.to_string(),
+            url: url.to_string(),
+            source: source.to_string(),
+            year: None,
+            authors: Vec::new(),
+            arxiv_id: crate::papers::extract_arxiv_id(url),
+            doi: None,
+            abstract_text: None,
+            paper: None,
+            excerpt: None,
+            read_method: None,
+            semantic_score: 0.0,
+        }
+    }
+
     pub(super) fn from_paper(paper: Paper) -> Self {
         Self {
             title: paper.title.clone(),
@@ -114,6 +131,34 @@ pub(super) fn dedupe_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate
         out.push(cand);
     }
     out
+}
+
+pub(super) fn build_round_query(topic: &str, claims: &[(String, String)]) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for (claim, mechanism) in claims {
+        for token in format!("{claim} {mechanism}").split_whitespace() {
+            let cleaned = token
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '+')
+                .to_string();
+            if cleaned.len() < 3 {
+                continue;
+            }
+            let key = cleaned.to_ascii_lowercase();
+            if let Some((_, count)) = counts.iter_mut().find(|(word, _)| word == &key) {
+                *count += 1;
+            } else {
+                counts.push((key, 1));
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let common = counts
+        .into_iter()
+        .take(7)
+        .map(|(word, _)| word)
+        .collect::<Vec<_>>()
+        .join(" ");
+    build_search_query(topic, &common)
 }
 
 pub(super) fn build_search_query(claim: &str, mechanism: &str) -> String {

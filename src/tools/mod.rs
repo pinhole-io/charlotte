@@ -35,8 +35,7 @@ use crate::crawl::scrape_many::LazyBrowserPool;
 use crate::search::SearchConfig;
 
 use agentic::AgenticCrawlTool;
-use fetch::FetchTool;
-
+pub(crate) use fetch::FetchTool;
 pub use fetch::fetch_url;
 #[cfg(feature = "library")]
 pub use library::register_library_tools;

@@ -229,8 +229,7 @@ fn finish_route(result: Result<(), playwright_rs::Error>) -> Result<(), playwrig
 
 fn is_target_closed_error(err: &playwright_rs::Error) -> bool {
     let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("target page, context or browser has been closed")
-        || msg.contains("target closed")
+    msg.contains("target page, context or browser has been closed") || msg.contains("target closed")
 }
 
 #[cfg(test)]

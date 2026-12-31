@@ -32,6 +32,8 @@ use crate::tools::research_read_tools;
 
 mod event;
 mod graph_live;
+#[cfg(feature = "papers")]
+mod idea;
 mod node;
 mod topic;
 mod types;
@@ -40,9 +42,16 @@ mod types;
 use event::{phase_preview, research_tool_events};
 #[cfg(test)]
 use graph_live::live_step;
-pub use graph_live::run_research_graph;
+pub use graph_live::{run_research_graph, run_research_graph_with};
+#[cfg(feature = "papers")]
+pub use idea::{
+    IdeaInvestigation, IdeaInvestigationRequest, IdeaNoveltyCheck, IdeaNoveltyMatch,
+    IdeaNoveltyVerdict, check_idea_novelty, check_idea_novelty_with, run_idea_investigation,
+    run_idea_investigation_with,
+};
 pub use topic::{
     TopicResearchConfig, parse_topic_decomposition, run_topic_research, run_topic_research_with,
+    run_topic_research_with_search,
 };
 #[cfg(test)]
 use types::Live;

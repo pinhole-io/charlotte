@@ -27,7 +27,7 @@ Return JSON only: {\"problem\":\"...\",\"constraints\":[\"...\"],\"assumptions\"
 const HARVEST_INSTRUCTION: &str = "\
 Extract surprising connections that the assigned facet reports would miss. \
 Join methods, constraints, or findings from different traces. \
-Do not restate a facet question. \
+Do not restate a facet question or the original topic. \
 Return JSON only: {\"sparks\":[{\"claim\":\"...\",\"mechanism\":\"...\",\
 \"connection\":\"...\",\"origin_trace\":\"...\"}]}";
 
@@ -282,10 +282,30 @@ where
     P: Fn(&str) + Send + Sync + 'static,
     E: Fn(ResearchEvent) + Send + Sync + 'static,
 {
+    let search = search_config_from_env()?;
+    run_topic_research_with_search(query, answers, cancel, options, config, &search, watch).await
+}
+
+/// Run topic research with explicit caps and an explicit search backend.
+pub async fn run_topic_research_with_search<N, P, E>(
+    query: &str,
+    answers: &[(String, String)],
+    cancel: CancellationToken,
+    options: ChatOptions,
+    config: TopicResearchConfig,
+    search: &SearchConfig,
+    watch: ResearchGraphWatch<N, P, E>,
+) -> Result<String, CharlotteError>
+where
+    N: Fn(ResearchNode) + Send + Sync + 'static,
+    P: Fn(&str) + Send + Sync + 'static,
+    E: Fn(ResearchEvent) + Send + Sync + 'static,
+{
     let http = http_client_from_env().map_err(|err| CharlotteError::msg(err.to_string()))?;
     let host = Arc::new(LiveTopicHost {
         http,
         options,
+        search: search.clone(),
         cancel: cancel.clone(),
         tool_rounds: if config.tool_rounds < 1 {
             DEFAULT_TOOL_ROUNDS
@@ -304,6 +324,7 @@ trait TopicResearchHost: Send + Sync {
         &self,
         query: &str,
         answers: &[(String, String)],
+        label: &str,
     ) -> Result<String, CharlotteError>;
     fn emit_node(&self, node: ResearchNode);
     fn emit_plan(&self, plan: &str);
@@ -334,6 +355,7 @@ impl SharedWatch {
 struct LiveTopicHost {
     http: HttpClient,
     options: ChatOptions,
+    search: SearchConfig,
     cancel: CancellationToken,
     tool_rounds: u32,
     watch: SharedWatch,
@@ -358,20 +380,23 @@ impl TopicResearchHost for LiveTopicHost {
         &self,
         query: &str,
         answers: &[(String, String)],
+        label: &str,
     ) -> Result<String, CharlotteError> {
         let on_node = Arc::clone(&self.watch.on_node);
         let on_plan = Arc::clone(&self.watch.on_plan);
         let on_event = Arc::clone(&self.watch.on_event);
-        run_research_graph(
+        let label = label.trim().to_string();
+        run_research_graph_with(
             query,
             answers,
             self.cancel.clone(),
             self.options.clone(),
             self.tool_rounds,
+            &self.search,
             ResearchGraphWatch {
                 on_node: move |node| on_node(node),
                 on_plan: move |plan| on_plan(plan),
-                on_event: move |event| on_event(event),
+                on_event: move |event| on_event(label_research_event(&label, event)),
             },
         )
         .await
@@ -403,13 +428,16 @@ async fn run_topic_research_on(
     check_cancel(&cancel)?;
     host.emit_node(ResearchNode::Decompose);
     host.emit_phase(ResearchNode::Decompose, query);
-    let raw = host.complete(DECOMPOSE_INSTRUCTION, query.trim()).await?;
+    let decompose_user = task_text(query, answers);
+    let raw = host
+        .complete(DECOMPOSE_INSTRUCTION, &decompose_user)
+        .await?;
     let decomposition = parse_topic_decomposition(&raw, query, config.max_facets);
     host.emit_plan(&decomposition.prompt_block());
 
     if decomposition.facets.len() <= 1 {
         check_cancel(&cancel)?;
-        return host.investigate(query, answers).await;
+        return host.investigate(query, answers, "topic").await;
     }
 
     let parent = task_text(query, answers);
@@ -420,6 +448,7 @@ async fn run_topic_research_on(
         .map(|facet| FacetJob {
             query: facet_query(&parent, &breakdown, facet),
             answers: Vec::new(),
+            label: facet.id.clone(),
         })
         .collect();
 
@@ -535,6 +564,7 @@ async fn run_topic_research_on(
 struct FacetJob {
     query: String,
     answers: Vec<(String, String)>,
+    label: String,
 }
 
 struct Trace {
@@ -567,7 +597,7 @@ async fn run_jobs(
                 .await
                 .map_err(|_| CharlotteError::msg("topic research pool closed"))?;
             check_cancel(&cancel)?;
-            let report = host.investigate(&job.query, &job.answers).await;
+            let report = host.investigate(&job.query, &job.answers, &job.label).await;
             drop(permit);
             report.map(|text| (idx, text))
         });
@@ -715,6 +745,7 @@ async fn follow_sparks(
         jobs.push(FacetJob {
             query: spark_query(follow.parent, follow.breakdown, spark),
             answers: Vec::new(),
+            label: format!("spark:{}", spark.claim),
         });
     }
     if jobs.is_empty() {
@@ -763,7 +794,7 @@ fn cheap_spark_gate(spark: &TopicSpark, facet_questions: &[String], query: &str)
     if !spark_joins_traces(spark) {
         return Some("spark does not join two traces".to_string());
     }
-    if token_jaccard(&spark.claim, query) >= SPARK_DUPLICATE_JACCARD {
+    if spark_restates_parent(spark, query) {
         return Some("spark restates the original question".to_string());
     }
     for question in facet_questions {
@@ -772,6 +803,32 @@ fn cheap_spark_gate(spark: &TopicSpark, facet_questions: &[String], query: &str)
         }
     }
     None
+}
+
+fn spark_restates_parent(spark: &TopicSpark, query: &str) -> bool {
+    let combined = format!("{} {}", spark.claim, spark.mechanism);
+    token_jaccard(&spark.claim, query) >= SPARK_DUPLICATE_JACCARD
+        || token_jaccard(&combined, query) >= SPARK_DUPLICATE_JACCARD
+        || token_jaccard(&spark.claim, query.trim()) >= SPARK_DUPLICATE_JACCARD
+}
+
+fn label_research_event(label: &str, event: ResearchEvent) -> ResearchEvent {
+    let label = label.trim();
+    if label.is_empty() {
+        return event;
+    }
+    match event {
+        ResearchEvent::Phase { node, preview } => ResearchEvent::Phase {
+            node,
+            preview: format!("[{label}] {preview}"),
+        },
+        ResearchEvent::Query(query) => ResearchEvent::Query(format!("[{label}] {query}")),
+        ResearchEvent::Reading(url) => ResearchEvent::Reading(format!("[{label}] {url}")),
+        ResearchEvent::Sources { query, pages } => ResearchEvent::Sources {
+            query: format!("[{label}] {query}"),
+            pages,
+        },
+    }
 }
 
 fn spark_joins_traces(spark: &TopicSpark) -> bool {
@@ -943,6 +1000,7 @@ mod scripted {
     pub(in super::super) struct ScriptedHost {
         pub replies: Mutex<VecDeque<String>>,
         pub graphs: Mutex<Vec<String>>,
+        pub completes: Mutex<Vec<String>>,
         pub delay_ms: u64,
     }
 
@@ -951,6 +1009,7 @@ mod scripted {
             Self {
                 replies: Mutex::new(replies.into()),
                 graphs: Mutex::new(Vec::new()),
+                completes: Mutex::new(Vec::new()),
                 delay_ms: 0,
             }
         }
@@ -958,11 +1017,11 @@ mod scripted {
 
     #[async_trait]
     impl TopicResearchHost for ScriptedHost {
-        async fn complete(
-            &self,
-            _instruction: &str,
-            _user: &str,
-        ) -> Result<String, CharlotteError> {
+        async fn complete(&self, _instruction: &str, user: &str) -> Result<String, CharlotteError> {
+            self.completes
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(user.to_string());
             self.replies
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
@@ -974,6 +1033,7 @@ mod scripted {
             &self,
             query: &str,
             _answers: &[(String, String)],
+            _label: &str,
         ) -> Result<String, CharlotteError> {
             if self.delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
@@ -1157,6 +1217,7 @@ mod tests {
         let host = Arc::new(ScriptedHost {
             replies: Mutex::new(vec![two_facet_json()].into()),
             graphs: Mutex::new(Vec::new()),
+            completes: Mutex::new(Vec::new()),
             delay_ms: 80,
         });
         let cancel = CancellationToken::new();
@@ -1181,5 +1242,63 @@ mod tests {
         assert!(err.to_string().contains("cancelled"));
         let graphs = host.graphs.lock().unwrap_or_else(|err| err.into_inner());
         assert!(graphs.len() < 2);
+    }
+
+    #[tokio::test]
+    async fn decompose_receives_clarifying_answers() {
+        let host = Arc::new(ScriptedHost::new(vec![
+            two_facet_json(),
+            serde_json::json!({ "sparks": [] }).to_string(),
+            "Final cited report https://example.org/1".to_string(),
+        ]));
+        run_topic_research_on(
+            "schema drift",
+            &[(
+                "What mechanism does this idea propose?".to_string(),
+                "Compare migration files against compiled query types".to_string(),
+            )],
+            CancellationToken::new(),
+            TopicResearchConfig {
+                max_spark_depth: 0,
+                ..TopicResearchConfig::default()
+            },
+            Arc::clone(&host) as Arc<dyn TopicResearchHost>,
+        )
+        .await
+        .expect("report");
+        let completes = host.completes.lock().unwrap_or_else(|err| err.into_inner());
+        let first = completes.first().expect("decompose payload");
+        assert!(first.contains("schema drift"));
+        assert!(first.contains("Compare migration files against compiled query types"));
+    }
+
+    #[test]
+    fn spark_that_restates_parent_claim_and_mechanism_is_dropped() {
+        let spark = TopicSpark {
+            claim: "Skip-list eviction for critical tokens".into(),
+            mechanism: "Keep a skip list of user-marked tokens during cache eviction".into(),
+            connection: "joins eviction traces with skip-list traces".into(),
+            origin_trace: "facet:evict+facet:index".into(),
+            kept: false,
+        };
+        let reason = cheap_spark_gate(
+            &spark,
+            &["how to evict tokens".into()],
+            "Skip-list eviction for critical tokens Keep a skip list of user-marked tokens during cache eviction",
+        );
+        assert_eq!(
+            reason.as_deref(),
+            Some("spark restates the original question")
+        );
+    }
+
+    #[test]
+    fn labeled_progress_prefixes_search_and_read_events() {
+        let labeled =
+            label_research_event("detect", ResearchEvent::Query("schema drift".to_string()));
+        assert_eq!(
+            labeled,
+            ResearchEvent::Query("[detect] schema drift".to_string())
+        );
     }
 }

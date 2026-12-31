@@ -17,7 +17,11 @@ use crate::search::SearchConfig;
 pub use arxiv::{
     ARXIV_MIN_INTERVAL, DEFAULT_ARXIV_API_URL, fetch_arxiv_by_id, parse_arxiv_atom, search_arxiv,
 };
-pub use prior_work::{PriorWorkMatch, PriorWorkOptions, PriorWorkResult, find_prior_work};
+pub use prior_work::{
+    PriorWorkClaim, PriorWorkMatch, PriorWorkOptions, PriorWorkResult, PriorWorkSeed,
+    find_prior_work, find_prior_work_batch, require_typesafe_credentials, screen_idea_claim,
+    screen_prior_work_matches, typesafe_credentials,
+};
 pub use read::{PaperReadMethod, PaperReadResult, PaperReadTarget, read_paper};
 pub use references::{
     PaperReference, PaperReferencesResult, extract_references, read_paper_references,

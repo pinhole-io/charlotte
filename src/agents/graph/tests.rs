@@ -435,7 +435,11 @@ async fn cache_eval_research_nodes_reuse_each_node_prefix() -> Result<(), Box<dy
             .contains(PLAN_INSTRUCTION)
     );
     let searches = search_server.received_requests().await.unwrap_or_default();
-    assert_eq!(searches.len(), 2);
+    assert_eq!(
+        searches.len(),
+        1,
+        "the second identical web_search should reuse the query cache"
+    );
     Ok(())
 }
 
@@ -466,7 +470,10 @@ async fn cache_eval_live_research_nodes() -> Result<(), Box<dyn std::error::Erro
         })
         .await?;
     let searches = search_server.received_requests().await.unwrap_or_default();
-    assert!(searches.len() >= 2, "web_search did not run in each pass");
+    assert!(
+        !searches.is_empty(),
+        "web_search did not run; identical follow-up queries may reuse the cache"
+    );
     log.finish("charlotte research nodes")?;
     Ok(())
 }

@@ -20,10 +20,34 @@ use crate::papers::{
 use crate::search::{SearchConfig, web_search};
 
 mod candidate;
+mod screen;
 
-use candidate::{build_search_query, candidate_from_reference, clip_chars, dedupe_candidates};
+pub use screen::{
+    ScreenMatch, require_typesafe_credentials, require_typesafe_credentials_from,
+    screen_idea_claim, screen_prior_work_matches, typesafe_credentials, typesafe_credentials_from,
+};
+
+use candidate::{
+    build_round_query, build_search_query, candidate_from_reference, clip_chars, dedupe_candidates,
+};
 
 const DEFAULT_EXCERPT_CHARS: usize = 2_400;
+const WEAK_PRIOR_WORK_SCORE: f32 = 0.25;
+
+/// One claim and mechanism pair for [`find_prior_work_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorWorkClaim {
+    pub claim: String,
+    pub mechanism: String,
+}
+
+/// Source already collected during research and reused as a prior-work candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriorWorkSeed {
+    pub title: String,
+    pub url: String,
+    pub source: String,
+}
 
 /// Options for [`find_prior_work`].
 #[derive(Debug, Clone)]
@@ -35,6 +59,8 @@ pub struct PriorWorkOptions {
     pub max_matches: usize,
     pub include_web: bool,
     pub arxiv_api_url: Option<String>,
+    /// When set, System One drops obviously unrelated candidates before paper reads.
+    pub screen: Option<superglue::providers::ProviderCredentials>,
 }
 
 impl Default for PriorWorkOptions {
@@ -47,6 +73,7 @@ impl Default for PriorWorkOptions {
             max_matches: 10,
             include_web: true,
             arxiv_api_url: None,
+            screen: None,
         }
     }
 }
@@ -96,21 +123,115 @@ pub async fn find_prior_work(
     mechanism: &str,
     options: &PriorWorkOptions,
 ) -> Result<PriorWorkResult, CharlotteError> {
-    let claim = claim.trim();
-    let mechanism = mechanism.trim();
-    if claim.is_empty() && mechanism.is_empty() {
-        return Err(CharlotteError::msg(
-            "find_prior_work requires a non-empty claim or mechanism",
-        ));
+    let mut results = find_prior_work_batch(
+        http,
+        search_config,
+        policy,
+        embedder,
+        "",
+        &[PriorWorkClaim {
+            claim: claim.to_string(),
+            mechanism: mechanism.to_string(),
+        }],
+        &[],
+        options,
+    )
+    .await?;
+    results.pop().ok_or_else(|| {
+        CharlotteError::msg("find_prior_work produced no result for the requested claim")
+    })
+}
+
+/// Search once for a round of claims, then rank and read per claim.
+///
+/// A shared topic query fills one candidate pool. Each claim is ranked against that
+/// pool. If the best score is weak, that claim runs its own query. Paper reads are
+/// cached so overlapping top hits are fetched once.
+#[allow(clippy::too_many_arguments)]
+pub async fn find_prior_work_batch(
+    http: &HttpClient,
+    search_config: &SearchConfig,
+    policy: &UrlPolicy,
+    embedder: &dyn TextEmbedder,
+    topic: &str,
+    claims: &[PriorWorkClaim],
+    seeds: &[PriorWorkSeed],
+    options: &PriorWorkOptions,
+) -> Result<Vec<PriorWorkResult>, CharlotteError> {
+    if claims.is_empty() {
+        return Ok(Vec::new());
     }
 
-    let query = build_search_query(claim, mechanism);
-    let queries = vec![query.clone()];
+    let pairs: Vec<(String, String)> = claims
+        .iter()
+        .map(|item| (item.claim.clone(), item.mechanism.clone()))
+        .collect();
+    let round_query = if topic.trim().is_empty() && claims.len() == 1 {
+        let only = claims.first().ok_or_else(|| {
+            CharlotteError::msg("find_prior_work_batch requires at least one claim")
+        })?;
+        build_search_query(&only.claim, &only.mechanism)
+    } else {
+        build_round_query(topic, &pairs)
+    };
 
+    let mut pool = retrieve_prior_work_pool(http, search_config, &round_query, options).await?;
+    for seed in seeds {
+        if seed.url.trim().is_empty() && seed.title.trim().is_empty() {
+            continue;
+        }
+        pool.candidates.push(Candidate::from_seed(
+            seed.title.trim(),
+            seed.url.trim(),
+            seed.source.trim(),
+        ));
+    }
+    pool.candidates = dedupe_candidates(pool.candidates);
+
+    let mut out = Vec::with_capacity(claims.len());
+    for item in claims {
+        let claim = item.claim.trim();
+        let mechanism = item.mechanism.trim();
+        if claim.is_empty() && mechanism.is_empty() {
+            return Err(CharlotteError::msg(
+                "find_prior_work requires a non-empty claim or mechanism",
+            ));
+        }
+        out.push(
+            score_prior_work_claim(
+                http,
+                search_config,
+                policy,
+                embedder,
+                claim,
+                mechanism,
+                &round_query,
+                &pool,
+                options,
+            )
+            .await?,
+        );
+    }
+    Ok(out)
+}
+
+struct PriorWorkPool {
+    candidates: Vec<Candidate>,
+    sources_ok: Vec<String>,
+    sources_failed: Vec<PaperSourceFailure>,
+    incomplete: bool,
+}
+
+async fn retrieve_prior_work_pool(
+    http: &HttpClient,
+    search_config: &SearchConfig,
+    query: &str,
+    options: &PriorWorkOptions,
+) -> Result<PriorWorkPool, CharlotteError> {
     let paper_res = search_papers(
         http,
         search_config,
-        &query,
+        query,
         &PaperSearchOptions {
             max_results_per_source: options.max_results_per_source.clamp(1, 20),
             max_total_results: (options.max_results_per_source * 2).clamp(4, 30),
@@ -124,7 +245,6 @@ pub async fn find_prior_work(
     let mut sources_ok = paper_res.sources_ok;
     let mut sources_failed = paper_res.sources_failed;
     let mut incomplete = paper_res.incomplete;
-
     let mut candidates: Vec<Candidate> = paper_res
         .papers
         .into_iter()
@@ -136,7 +256,7 @@ pub async fn find_prior_work(
             http,
             None,
             search_config,
-            &query,
+            query,
             options.max_results_per_source.clamp(1, 15),
         )
         .await
@@ -192,7 +312,52 @@ pub async fn find_prior_work(
         }
     }
 
-    candidates = dedupe_candidates(candidates);
+    Ok(PriorWorkPool {
+        candidates: dedupe_candidates(candidates),
+        sources_ok,
+        sources_failed,
+        incomplete,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn score_prior_work_claim(
+    http: &HttpClient,
+    search_config: &SearchConfig,
+    policy: &UrlPolicy,
+    embedder: &dyn TextEmbedder,
+    claim: &str,
+    mechanism: &str,
+    round_query: &str,
+    pool: &PriorWorkPool,
+    options: &PriorWorkOptions,
+) -> Result<PriorWorkResult, CharlotteError> {
+    let mut queries = vec![round_query.to_string()];
+    let mut candidates = pool.candidates.clone();
+    let mut sources_ok = pool.sources_ok.clone();
+    let mut sources_failed = pool.sources_failed.clone();
+    let mut incomplete = pool.incomplete;
+
+    if !candidates.is_empty() {
+        let query_text = format!("{claim}\n{mechanism}").trim().to_string();
+        rank_candidates(embedder, &query_text, &mut candidates).await?;
+    }
+
+    let best = candidates
+        .first()
+        .map(|cand| cand.semantic_score)
+        .unwrap_or(0.0);
+    let claim_query = build_search_query(claim, mechanism);
+    if best < WEAK_PRIOR_WORK_SCORE && claim_query != round_query {
+        let extra = retrieve_prior_work_pool(http, search_config, &claim_query, options).await?;
+        queries.push(claim_query);
+        candidates.extend(extra.candidates);
+        sources_ok.extend(extra.sources_ok);
+        sources_failed.extend(extra.sources_failed);
+        incomplete |= extra.incomplete;
+        candidates = dedupe_candidates(candidates);
+    }
+
     if candidates.is_empty() {
         return Ok(PriorWorkResult {
             claim: claim.to_string(),
@@ -207,8 +372,19 @@ pub async fn find_prior_work(
 
     let query_text = format!("{claim}\n{mechanism}").trim().to_string();
     let query_vec = rank_candidates(embedder, &query_text, &mut candidates).await?;
+    candidates = screen_candidates(http, claim, mechanism, candidates, options).await?;
+    if candidates.is_empty() {
+        return Ok(PriorWorkResult {
+            claim: claim.to_string(),
+            mechanism: mechanism.to_string(),
+            queries,
+            matches: Vec::new(),
+            sources_ok,
+            sources_failed,
+            incomplete,
+        });
+    }
 
-    // Read the top N closest candidates and look up references from the closest papers.
     let read_cap = options
         .max_read_papers
         .max(options.max_reference_lookups)
@@ -270,6 +446,7 @@ pub async fn find_prior_work(
         }
         candidates.extend(reference_candidates);
         candidates = dedupe_candidates(candidates);
+        candidates = screen_candidates(http, claim, mechanism, candidates, options).await?;
     }
 
     candidates.sort_by(|a, b| {
@@ -290,6 +467,46 @@ pub async fn find_prior_work(
         sources_failed,
         incomplete,
     })
+}
+
+async fn screen_candidates(
+    http: &HttpClient,
+    claim: &str,
+    mechanism: &str,
+    candidates: Vec<Candidate>,
+    options: &PriorWorkOptions,
+) -> Result<Vec<Candidate>, CharlotteError> {
+    let Some(credentials) = options.screen.as_ref() else {
+        return Ok(candidates);
+    };
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    let snippets: Vec<String> = candidates
+        .iter()
+        .map(|cand| {
+            cand.excerpt
+                .clone()
+                .or_else(|| cand.abstract_text.clone())
+                .unwrap_or_default()
+        })
+        .collect();
+    let offered: Vec<screen::ScreenMatch<'_>> = candidates
+        .iter()
+        .zip(snippets.iter())
+        .map(|(cand, snippet)| screen::ScreenMatch {
+            title: cand.title.as_str(),
+            url: cand.url.as_str(),
+            snippet: snippet.as_str(),
+        })
+        .collect();
+    let keep =
+        screen::screen_prior_work_matches(http, credentials, claim, mechanism, &offered).await?;
+    Ok(candidates
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(cand, keep)| keep.then_some(cand))
+        .collect())
 }
 
 async fn rank_candidates(

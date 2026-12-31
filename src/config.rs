@@ -193,7 +193,8 @@ fn search_config_from_values(
         SearchConfig::new(backend, searxng_base_url, web_search_cooldown)
             .with_searxng_request_timeout(crate::search::searxng_request_timeout_from_value(
                 timeout_raw,
-            )?),
+            )?)
+            .with_shared_env_throttle(),
     )
 }
 

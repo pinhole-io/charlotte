@@ -21,13 +21,34 @@ where
     P: Fn(&str),
     E: Fn(ResearchEvent) + Send + Sync + 'static,
 {
+    let search = search_config_from_env()?;
+    run_research_graph_with(query, answers, cancel, options, tool_rounds, &search, watch).await
+}
+
+/// Run the live graph with an explicit [`SearchConfig`].
+///
+/// Callers that already built a search config, such as the ideas researcher, should
+/// use this so graph searches share that throttle and cache.
+pub async fn run_research_graph_with<N, P, E>(
+    query: &str,
+    answers: &[(String, String)],
+    cancel: CancellationToken,
+    options: ChatOptions,
+    tool_rounds: u32,
+    search: &SearchConfig,
+    watch: ResearchGraphWatch<N, P, E>,
+) -> Result<String, CharlotteError>
+where
+    N: Fn(ResearchNode),
+    P: Fn(&str),
+    E: Fn(ResearchEvent) + Send + Sync + 'static,
+{
     let ResearchGraphWatch {
         on_node,
         on_plan,
         on_event,
     } = watch;
     let http = http_client_from_env().map_err(|err| CharlotteError::msg(err.to_string()))?;
-    let search = search_config_from_env()?;
     let browser_config = research_browser_config();
     let task = task_text(query, answers);
     let tool_rounds = if tool_rounds < 1 {
@@ -43,7 +64,7 @@ where
         http: &http,
         options: &options,
         tool_rounds,
-        search: &search,
+        search,
         browser_config: &browser_config,
         browser: &mut browser,
         on_event: &on_event,
@@ -142,7 +163,7 @@ pub(super) async fn live_step(
         ResearchNode::Search => {
             search_node(
                 live,
-                "Follow the plan. Search the web and academic papers for the investigation. Call web_search or paper_search. Report the titles, URLs, and snippets you will use.",
+                "Follow the plan. Search the web and academic papers for the investigation. Call web_search or paper_search. `site:` is a host plus the topic (`site:example.com topic`); do not put a path after the host. If a `site:` query returns no results, search again without `site:`. Report the titles, URLs, and snippets you will use.",
                 &user,
             )
             .await

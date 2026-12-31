@@ -82,6 +82,16 @@ path = "examples/charlotte_research.rs"
 required-features = ["full"]
 
 [[example]]
+name = "charlotte_idea"
+path = "examples/charlotte_idea.rs"
+required-features = ["full"]
+
+[[example]]
+name = "charlotte_idea_novelty"
+path = "examples/charlotte_idea_novelty.rs"
+required-features = ["full"]
+
+[[example]]
 name = "babe_chat"
 path = "examples/babe_chat.rs"
 required-features = ["full"]

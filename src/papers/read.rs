@@ -1,8 +1,13 @@
 //! Paper reading pipeline: arXiv HTML -> open PDF -> HTML landing page -> abstract fallback.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use superglue::http::HttpClient;
+use tokio::sync::Mutex;
 
 use crate::browser::url_policy::UrlPolicy;
 use crate::error::CharlotteError;
@@ -12,6 +17,17 @@ use crate::ingest::safe_fetch::fetch_bounded;
 use crate::papers::{Paper, extract_arxiv_id, fetch_arxiv_by_id, strip_arxiv_version};
 
 const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
+const PAPER_READ_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const PAPER_READ_CACHE_MAX_ENTRIES: usize = 256;
+
+static PAPER_READ_CACHE: LazyLock<Mutex<HashMap<String, CachedPaperRead>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone)]
+struct CachedPaperRead {
+    result: PaperReadResult,
+    stored_at: Instant,
+}
 
 /// Which source supplied the returned paper text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +79,105 @@ pub async fn read_paper(
     max_chars: usize,
 ) -> Result<PaperReadResult, CharlotteError> {
     let max_chars = max_chars.max(1);
+    let cache_key = paper_read_cache_key(target, max_chars);
+    if let Some(key) = cache_key.as_deref()
+        && let Some(hit) = paper_read_cache_get(key).await
+    {
+        return Ok(hit);
+    }
+    let result = read_paper_uncached(http, policy, target, max_chars).await?;
+    if let Some(key) = cache_key {
+        paper_read_cache_put(key, result.clone()).await;
+    }
+    Ok(result)
+}
+
+fn paper_read_cache_key(target: &PaperReadTarget, max_chars: usize) -> Option<String> {
+    let raw_url = target
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| target.paper.as_ref().map(|p| p.url.as_str()));
+    let arxiv_id = target
+        .arxiv_id
+        .as_deref()
+        .and_then(extract_arxiv_id)
+        .or_else(|| raw_url.and_then(extract_arxiv_id))
+        .or_else(|| {
+            target
+                .paper
+                .as_ref()
+                .and_then(|p| p.arxiv_id.as_deref().and_then(extract_arxiv_id))
+        });
+    let html_url = target
+        .paper
+        .as_ref()
+        .and_then(|paper| paper.html_url.as_deref())
+        .unwrap_or("");
+    let pdf_url = target
+        .paper
+        .as_ref()
+        .and_then(|paper| paper.pdf_url.as_deref())
+        .unwrap_or("");
+    let url = raw_url.unwrap_or("");
+    if arxiv_id.is_none() && url.is_empty() {
+        return None;
+    }
+    let id = arxiv_id
+        .as_deref()
+        .map(strip_arxiv_version)
+        .unwrap_or_default();
+    Some(format!(
+        "arxiv:{id}|url:{}|html:{}|pdf:{}|{max_chars}",
+        normalize_cache_url(url),
+        normalize_cache_url(html_url),
+        normalize_cache_url(pdf_url),
+    ))
+}
+
+fn normalize_cache_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+async fn paper_read_cache_get(key: &str) -> Option<PaperReadResult> {
+    let mut cache = PAPER_READ_CACHE.lock().await;
+    let entry = cache.get(key)?;
+    if entry.stored_at.elapsed() > PAPER_READ_CACHE_TTL {
+        cache.remove(key);
+        return None;
+    }
+    Some(entry.result.clone())
+}
+
+async fn paper_read_cache_put(key: String, result: PaperReadResult) {
+    let mut cache = PAPER_READ_CACHE.lock().await;
+    if cache.len() >= PAPER_READ_CACHE_MAX_ENTRIES {
+        cache.retain(|_, entry| entry.stored_at.elapsed() <= PAPER_READ_CACHE_TTL);
+    }
+    if cache.len() >= PAPER_READ_CACHE_MAX_ENTRIES
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.stored_at)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(
+        key,
+        CachedPaperRead {
+            result,
+            stored_at: Instant::now(),
+        },
+    );
+}
+
+async fn read_paper_uncached(
+    http: &HttpClient,
+    policy: &UrlPolicy,
+    target: &PaperReadTarget,
+    max_chars: usize,
+) -> Result<PaperReadResult, CharlotteError> {
     let mut paper = target.paper.clone();
     let raw_url = target
         .url

@@ -81,6 +81,24 @@ export OPENAI_API_KEY=sk-...
 cargo run --example charlotte_research -- "Summarize recent Rust release notes. Cite URLs."
 ```
 
+Check whether one idea already exists. With no claim, this uses the skip-list fixture. Idea novelty also needs `TYPESAFE_API_KEY`:
+
+```bash
+cargo run --example charlotte_idea_novelty
+cargo run --example charlotte_idea_novelty -- \
+  --mechanism "Keep a skip list of user-marked tokens during cache eviction" \
+  "Skip-list eviction for critical tokens"
+```
+
+Investigate one idea: check prior work, then print a cited report:
+
+```bash
+cargo run --example charlotte_idea -- "Skip-list eviction for critical tokens"
+cargo run --example charlotte_idea -- \
+  --mechanism "Keep a skip list of user-marked tokens during cache eviction" \
+  "Skip-list eviction for critical tokens"
+```
+
 Interactive research chat:
 
 ```bash
@@ -174,6 +192,8 @@ export CHARLOTTE_CDP_ENDPOINT=ws://127.0.0.1:9222
 
 Set `CHARLOTTE_SEARCH_BACKEND=browser` to scrape HTML search results through the browser. Navigation and page tools always use the browser. Run SearXNG yourself when you keep the default search backend.
 
+Search configs created from the environment share one SearXNG throttle and query cache per base URL. Identical queries, including empty result sets, reuse that cache for about 15 minutes and skip the cooldown. `SearchConfig::new` stays isolated so tests with mock servers do not share that state.
+
 ## Academic papers and Babe library
 
 - **`pdf` feature.** `pdf_oxide` converts PDF bytes to Markdown with bounded file size and page count. `fetch` rejects PDF responses with a clear error instead of returning raw bytes.
@@ -229,6 +249,8 @@ Charlotte applies these rules:
 | Example | Needs | What it does |
 | --- | --- | --- |
 | `charlotte_research` | `OPENAI_API_KEY` and Chromium | Research chat with browser tools |
+| `charlotte_idea_novelty` | `OPENAI_API_KEY`, `TYPESAFE_API_KEY`, and a search backend | Check whether one idea already exists |
+| `charlotte_idea` | `OPENAI_API_KEY`, `TYPESAFE_API_KEY`, and a search backend | Check prior work for one idea, then print a cited report |
 | `babe_chat` | `OPENAI_API_KEY` and Qdrant | Babe agent and Qdrant tools. No browser. |
 | `ingest_raw` | nothing | Chunk raw text. No API key and no browser. |
 | `crawl_load.sh` | Chromium, curl, and python3 | Starts `charlotte-crawl` and checks admission, auth, and rejected URLs. |

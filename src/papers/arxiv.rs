@@ -1,5 +1,6 @@
 //! Direct arXiv Atom API client with a shared single-connection 3-second limiter.
 
+use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,10 +21,30 @@ const ARXIV_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ARXIV_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ARXIV_429_RETRY_DELAY: Duration = Duration::from_secs(5);
 const ARXIV_429_COOLDOWN: Duration = Duration::from_secs(15);
+const ARXIV_429_MAX_ATTEMPTS: u32 = 3;
+const ARXIV_429_MAX_WAIT: Duration = Duration::from_secs(30);
 
 /// Earliest instant the next live arXiv API call may start.
 static ARXIV_NEXT_ALLOWED: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 static ARXIV_HTTP_CLIENT: OnceLock<HttpClient> = OnceLock::new();
+static ARXIV_SEARCH_CACHE: LazyLock<Mutex<HashMap<ArxivSearchCacheKey, CachedArxivSearch>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const ARXIV_SEARCH_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const ARXIV_SEARCH_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ArxivSearchCacheKey {
+    base_url: String,
+    query: String,
+    max_results: usize,
+}
+
+#[derive(Debug, Clone)]
+struct CachedArxivSearch {
+    papers: Vec<Paper>,
+    stored_at: Instant,
+}
 
 fn arxiv_http_client(fallback: &HttpClient) -> HttpClient {
     if let Some(cached) = ARXIV_HTTP_CLIENT.get() {
@@ -81,6 +102,18 @@ pub(crate) async fn search_arxiv_at(
         return Err(CharlotteError::msg("arXiv query must not be empty"));
     }
     let max_results = max_results.clamp(1, 25);
+    let cache_key = ArxivSearchCacheKey {
+        base_url: base_url.trim().trim_end_matches('/').to_string(),
+        query: trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase(),
+        max_results,
+    };
+    if let Some(hit) = arxiv_search_cache_get(&cache_key).await {
+        return Ok(hit);
+    }
     let compact = compact_arxiv_query(trimmed);
     let search_query = format!("all:{compact}");
     let url = format!(
@@ -89,7 +122,41 @@ pub(crate) async fn search_arxiv_at(
         urlencoding::encode(&search_query)
     );
     let bytes = throttled_arxiv_get(http, &url, enforce_rate_limit).await?;
-    parse_arxiv_atom(&bytes)
+    let papers = parse_arxiv_atom(&bytes)?;
+    arxiv_search_cache_put(cache_key, papers.clone()).await;
+    Ok(papers)
+}
+
+async fn arxiv_search_cache_get(key: &ArxivSearchCacheKey) -> Option<Vec<Paper>> {
+    let mut cache = ARXIV_SEARCH_CACHE.lock().await;
+    let entry = cache.get(key)?;
+    if entry.stored_at.elapsed() > ARXIV_SEARCH_CACHE_TTL {
+        cache.remove(key);
+        return None;
+    }
+    Some(entry.papers.clone())
+}
+
+async fn arxiv_search_cache_put(key: ArxivSearchCacheKey, papers: Vec<Paper>) {
+    let mut cache = ARXIV_SEARCH_CACHE.lock().await;
+    if cache.len() >= ARXIV_SEARCH_CACHE_MAX_ENTRIES {
+        cache.retain(|_, entry| entry.stored_at.elapsed() <= ARXIV_SEARCH_CACHE_TTL);
+    }
+    if cache.len() >= ARXIV_SEARCH_CACHE_MAX_ENTRIES
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.stored_at)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(
+        key,
+        CachedArxivSearch {
+            papers,
+            stored_at: Instant::now(),
+        },
+    );
 }
 
 async fn throttled_arxiv_get(
@@ -115,36 +182,43 @@ async fn throttled_arxiv_get(
             sleep(deadline.saturating_duration_since(now)).await;
         }
     }
-    let first = client.get(url).await;
-    match first {
-        Ok(bytes) => {
-            *next_allowed = Some(Instant::now() + ARXIV_MIN_INTERVAL);
-            Ok(bytes.to_vec())
-        }
-        Err(err) if err.status().is_some_and(|s| s.as_u16() == 429) => {
-            tracing::warn!("arXiv returned 429 Rate exceeded; cooling down before single retry");
-            sleep(ARXIV_429_RETRY_DELAY).await;
-            match client.get(url).await {
-                Ok(bytes) => {
-                    *next_allowed = Some(Instant::now() + ARXIV_MIN_INTERVAL);
-                    Ok(bytes.to_vec())
-                }
-                Err(retry_err) => {
-                    let extra = if retry_err.status().is_some_and(|s| s.as_u16() == 429) {
-                        ARXIV_429_COOLDOWN
-                    } else {
-                        ARXIV_MIN_INTERVAL
-                    };
-                    *next_allowed = Some(Instant::now() + extra);
-                    Err(CharlotteError::msg(format!(
-                        "arXiv request failed: {retry_err}"
-                    )))
-                }
+    let mut attempt = 0;
+    loop {
+        match client.get(url).await {
+            Ok(bytes) => {
+                *next_allowed = Some(Instant::now() + ARXIV_MIN_INTERVAL);
+                return Ok(bytes.to_vec());
             }
-        }
-        Err(err) => {
-            *next_allowed = Some(Instant::now() + ARXIV_MIN_INTERVAL);
-            Err(CharlotteError::msg(format!("arXiv request failed: {err}")))
+            Err(err)
+                if err.status().is_some_and(|status| status.as_u16() == 429)
+                    && attempt + 1 < ARXIV_429_MAX_ATTEMPTS =>
+            {
+                let fallback = if attempt == 0 {
+                    ARXIV_429_RETRY_DELAY
+                } else {
+                    ARXIV_429_COOLDOWN
+                };
+                let delay = err
+                    .retry_after_hint()
+                    .unwrap_or(fallback)
+                    .min(ARXIV_429_MAX_WAIT);
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    delay_ms = delay.as_millis() as u64,
+                    "arXiv returned 429 Rate exceeded; cooling down before retry"
+                );
+                sleep(delay).await;
+                attempt += 1;
+            }
+            Err(err) => {
+                let extra = if err.status().is_some_and(|status| status.as_u16() == 429) {
+                    ARXIV_429_COOLDOWN
+                } else {
+                    ARXIV_MIN_INTERVAL
+                };
+                *next_allowed = Some(Instant::now() + extra);
+                return Err(CharlotteError::msg(format!("arXiv request failed: {err}")));
+            }
         }
     }
 }
@@ -340,6 +414,7 @@ mod tests {
             .and(query_param("search_query", "all:rag survey"))
             .and(query_param("max_results", "3"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(SAMPLE_ATOM))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -353,6 +428,55 @@ mod tests {
         )
         .await
         .expect("search_arxiv_at");
+        assert_eq!(papers.len(), 1);
+        assert_eq!(papers[0].arxiv_id.as_deref(), Some("2312.10997v5"));
+
+        let cached = search_arxiv_at(
+            &http,
+            &format!("{}/api/query", server.uri()),
+            "rag survey",
+            3,
+            false,
+        )
+        .await
+        .expect("cached arxiv search");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].arxiv_id.as_deref(), Some("2312.10997v5"));
+    }
+
+    #[tokio::test]
+    async fn search_arxiv_retries_after_rate_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/query"))
+            .and(query_param("search_query", "all:rate limit retry"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string("Rate exceeded"),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/query"))
+            .and(query_param("search_query", "all:rate limit retry"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(SAMPLE_ATOM))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let http = crate::config::http_client_from_env().expect("http");
+        let papers = search_arxiv_at(
+            &http,
+            &format!("{}/api/query", server.uri()),
+            "rate limit retry",
+            3,
+            true,
+        )
+        .await
+        .expect("arxiv retry");
         assert_eq!(papers.len(), 1);
         assert_eq!(papers[0].arxiv_id.as_deref(), Some("2312.10997v5"));
     }
